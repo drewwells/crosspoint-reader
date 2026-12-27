@@ -1,4 +1,5 @@
 #include "HalPowerManager.h"
+#include <esp_system.h>
 
 #include <BoardConfig.h>
 #include <Logging.h>
@@ -82,6 +83,12 @@ void HalPowerManager::setPowerSaving(bool enabled) {
 }
 
 void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton) const {
+#if defined(CROSSPOINT_BENCH_NEVER_SLEEP) && CROSSPOINT_BENCH_NEVER_SLEEP
+  // Unattended bench: nobody can press POWER, so every sleep request restarts instead.
+  LOG_INF("PWR", "BENCH: deep sleep replaced by restart");
+  delay(50);
+  esp_restart();
+#endif
 #if FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO
   // The frontlight driver and touch share I2C; turn the light off before touch
   // releases the bus. On Picco this also puts the TMA525C to sleep.

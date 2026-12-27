@@ -221,3 +221,19 @@ TEST(KOReaderXPathResolver, AcceptsPlainAndIndexedBodiesFromSync) {
     }
   }
 }
+
+// Without a DOCTYPE these chapters used to fail to parse. They now resolve as they do with one: these resolvers have
+// no default handler, so the entities are not counted.
+TEST(KOReaderXPathResolver, HtmlEntitiesDoNotStopTheResolversWithoutDoctype) {
+  constexpr char kDoctype[] =
+      "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.1//EN\" \"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd\">";
+  for (const char* prolog : {"", "<!DOCTYPE html>", static_cast<const char*>(kDoctype)}) {
+    SCOPED_TRACE(prolog);
+    const auto epub = epubWith(std::string(prolog) + "<html><body><p>a&nbsp;b&zzz;c</p><p>d</p></body></html>");
+
+    EXPECT_EQ(ChapterXPathResolver::findXPathForParagraph(epub, 0, 2), "/body/DocFragment[1]/body/p[2]");
+    EXPECT_EQ(ChapterXPathResolver::findXPathForVisibleTextOffset(epub, 0, 2),
+              "/body/DocFragment[1]/body/p[1]/text()[1].2");
+    EXPECT_EQ(ChapterXPathResolver::findXPathForProgress(epub, 0, 1.0f), "/body/DocFragment[1]/body/p[2]/text()[1].1");
+  }
+}

@@ -99,6 +99,7 @@ class ParagraphTextCounter final : public Print {
     }
 
     XML_SetUserData(parser, this);
+    XML_SetSkipUndeclaredEntities(parser, XML_TRUE);
     XML_SetElementHandler(parser, &ParagraphTextCounter::startElement, &ParagraphTextCounter::endElement);
     XML_SetCharacterDataHandler(parser, &ParagraphTextCounter::characterData);
   }
@@ -232,6 +233,7 @@ class XPathParagraphResolver final : public Print {
     }
 
     XML_SetUserData(parser, this);
+    XML_SetSkipUndeclaredEntities(parser, XML_TRUE);
     XML_SetElementHandler(parser, &XPathParagraphResolver::startElement, &XPathParagraphResolver::endElement);
   }
 
@@ -369,6 +371,7 @@ class XPathProgressResolver final : public Print {
     }
 
     XML_SetUserData(parser, this);
+    XML_SetSkipUndeclaredEntities(parser, XML_TRUE);
     XML_SetElementHandler(parser, &XPathProgressResolver::startElement, &XPathProgressResolver::endElement);
     XML_SetCharacterDataHandler(parser, &XPathProgressResolver::characterData);
     XML_SetCommentHandler(parser, &XPathProgressResolver::comment);

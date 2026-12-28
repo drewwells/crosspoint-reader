@@ -60,6 +60,7 @@
 #include "network/CrossPointWebServer.h"
 #include "network/WifiService.h"
 #include "platform/UsbSerialJtagHandoff.h"
+#include "sync/AutoSync.h"
 #include "sync/SyncEngine.h"
 #include "util/ButtonNavigator.h"
 #include "util/PluginEvents.h"
@@ -854,6 +855,7 @@ void setup() {
   trustedtime::init();
   bleturner::begin(pageturner::host, SETTINGS.ble);
   wifiservice::begin();
+  autosync::begin();
 
   switch (wakeupReason) {
     case HalGPIO::WakeupReason::PowerButton:
@@ -1090,6 +1092,8 @@ void loop() {
     const bool turnerChosen = ble.compiledIn && SETTINGS.ble.enabled && SETTINGS.ble.peerAddr[0] != '\0';
     wifiservice::tick({ble.running || ble.starting || ble.stopping || activityManager.requiresExclusiveStorageLoop(),
                        turnerChosen && (remoteContext || homeShown)});
+    // A chosen page turner gets the radio first: sync waits until it is not wanted.
+    autosync::tick(turnerChosen && (remoteContext || homeShown));
   }
 
   if (activityManager.requiresExclusiveStorageLoop()) {

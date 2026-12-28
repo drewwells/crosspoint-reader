@@ -20,6 +20,7 @@
 #include "ReaderActivity.h"
 #include "ReaderToolbarUi.h"
 #include "components/OptionPopup.h"
+#include "sync/AutoSync.h"
 
 class EpubReaderActivity final : public ReaderActivity {
 #ifdef BOARD_HAS_PSRAM
@@ -117,6 +118,22 @@ class EpubReaderActivity final : public ReaderActivity {
   int autoTurnOption = 0;  // current auto page-turn rate index (More panel)
   std::vector<EpubReaderMenuActivity::MenuItem> moreItems;
   EpubReaderMenuActivity::MenuAction selectedMenuAction = EpubReaderMenuActivity::MenuAction::SELECT_CHAPTER;
+
+  // Background reading-place sync (sync/AutoSync). The reader reports the pages it shows and
+  // goes to, or offers, the place the server has.
+  bool openedWithProgress = false;
+  std::atomic<bool> userMovedUnreported{false};
+  bool userMovedSinceOpen = false;                 // loop task
+  std::optional<autosync::ServerPlace> syncOffer;  // loop task
+  std::atomic<int> syncPromptPercent{-1};          // read by the render task; -1: no prompt
+  std::atomic<bool> syncPromptShown{false};        // set once it is on screen
+  Rect syncPromptRect{};                           // written before syncPromptShown
+  void noteUserMove();
+  void reportShownPage(int page, int pageCount, bool hasOffset, uint32_t offset, int spine, float spineFraction);
+  // Takes the server's place or answers the prompt. True: the input of this pass is used up.
+  bool handleSyncPlace();
+  void goToSyncPlace(const placesync::Place& place);
+  void closeSyncOffer(bool accept);
 
   // Footnote support
   std::vector<FootnoteEntry> currentPageFootnotes;

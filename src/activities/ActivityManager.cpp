@@ -32,6 +32,7 @@
 #include "reader/RemoteTurnGate.h"
 #include "settings/OpdsServerListActivity.h"
 #include "settings/SettingsListActivity.h"
+#include "sync/AutoSync.h"
 #include "util/BmpViewerActivity.h"
 #include "util/FrontlightPanelActivity.h"
 #include "util/FullScreenMessageActivity.h"
@@ -487,6 +488,8 @@ void ActivityManager::prepareForSleep() {
   RenderLock lock;
   for (const auto& activity : stackActivities) activity->prepareForSleep();
   if (currentActivity) currentActivity->prepareForSleep();
+  // The background sync leaves the card alone from here on.
+  autosync::stop();
 }
 
 void ActivityManager::requestUpdate(bool immediate) {

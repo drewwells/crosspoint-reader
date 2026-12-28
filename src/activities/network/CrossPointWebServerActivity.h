@@ -8,6 +8,7 @@
 #include "activities/Activity.h"
 #include "network/CrossPointWebServer.h"
 #include "network/WifiService.h"
+#include "sync/AutoSync.h"
 
 // Web server activity states
 enum class WebServerActivityState {
@@ -71,6 +72,7 @@ class CrossPointWebServerActivity final : public Activity {
   // PSRAM boards: the lease keeps the joined network; the hotspot takes the radio.
   wifiservice::Lease wifiLease;
   wifiservice::Radio wifiRadio;
+  autosync::Suspend autoSyncPause;  // transfers get the memory, and may edit the account
 
  public:
   explicit CrossPointWebServerActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,

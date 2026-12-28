@@ -49,7 +49,6 @@ void release(const uint8_t* p) {
   if (p && p == block) claimed.store(false);
 }
 
-
 void neverClaimOnThisTask() { declines = true; }
 
 }  // namespace buildscratch

@@ -10,6 +10,7 @@
 #include "activities/Activity.h"
 #include "components/UiAppHost.h"
 #include "network/WifiService.h"
+#include "sync/AutoSync.h"
 
 /**
  * Activity for syncing reading progress with KOReader sync server.
@@ -35,6 +36,10 @@ class KOReaderSyncActivity final : public Activity, private UiAppHost {
 
  private:
   wifiservice::Lease wifiLease;
+  autosync::Suspend autoSyncPause;  // one sync of this book at a time
+  bool clippingsFailed = false;
+  // The record under this book's own id, when the other id's was shown instead.
+  std::optional<placesync::Remote> primaryRemote;
   enum State {
     WIFI_SELECTION,
     CONNECTING,

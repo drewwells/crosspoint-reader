@@ -8,6 +8,7 @@
 #include "SdCardFontSystem.h"
 #include "SilentRestart.h"
 #include "components/UITheme.h"
+#include "sync/AutoSync.h"
 
 namespace fui = freeink::ui;
 
@@ -22,6 +23,7 @@ void UsbDriveActivity::onEnter() {
 
   // Show the safety instructions before giving the raw SD card to the USB host.
   requestUpdateAndWait();
+  autosync::stop();  // the card goes to the host; the reader restarts afterwards
   if (!Storage.beginUsbDrive()) {
     LOG_ERR("USB", "Unable to start USB Drive");
     preparing = false;

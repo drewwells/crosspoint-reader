@@ -66,6 +66,17 @@ void KOReaderSyncActivity::ensureEpubLoaded() {
   }
 }
 
+namespace {
+placesync::Place placeOf(const CrossPointPosition& position, const float pct) {
+  placesync::Place place;
+  place.spine = static_cast<uint16_t>(position.spineIndex);
+  place.hasOffset = position.hasVisibleTextOffset;
+  place.offset = position.visibleTextOffset;
+  place.pct = pct;
+  return place;
+}
+}  // namespace
+
 void KOReaderSyncActivity::saveProgressAndReturn(int spineIndex, int page) {
   // epub is guaranteed non-null here: ensureEpubLoaded() was called in performSync() before
   // SHOWING_RESULT state is entered, and this method is only called from that state.
@@ -83,6 +94,11 @@ void KOReaderSyncActivity::saveProgressAndReturn(int spineIndex, int page) {
     requestUpdate(true);
     return;
   }
+  // The record holds what the server has under this id, and where the reader now is.
+  const placesync::Place applied = placeOf(remotePosition, remoteProgress.percentage);
+  placesync::Remote server{remoteProgress.progress, applied};
+  if (primaryRemote) server = *primaryRemote;
+  autosync::recordSynced(epubPath, documentHash, applied, server);
   returnToReader();
 }
 
@@ -95,6 +111,10 @@ bool KOReaderSyncActivity::smartSyncEnabled() const {
 void KOReaderSyncActivity::markAutoReturn() { autoReturnAt = millis() + AUTO_RETURN_DELAY_MS; }
 
 void KOReaderSyncActivity::completeAlreadySynced() {
+  if (hasRemoteProgress) {
+    autosync::recordSynced(epubPath, documentHash, placeOf(localPosition, localProgress.percentage),
+                           {remoteProgress.progress, placeOf(remotePosition, remoteProgress.percentage)});
+  }
   {
     RenderLock lock(*this);
     state = SYNC_COMPLETE;
@@ -161,11 +181,12 @@ void KOReaderSyncActivity::performSync() {
     pull = syncEngine::pull(epubPath, smartSyncEnabled());
   }
   documentHash = pull.documentHash;
-  if (documentHash.empty() || !pull.extensionsSynced) {
+  clippingsFailed = !pull.extensionsSynced;
+  if (documentHash.empty()) {
     {
       RenderLock lock(*this);
       state = SYNC_FAILED;
-      statusMessage = documentHash.empty() ? tr(STR_HASH_FAILED) : tr(STR_CLIPPING_SYNC_FAILED);
+      statusMessage = tr(STR_HASH_FAILED);
     }
     requestUpdate(true);
     return;
@@ -242,7 +263,9 @@ void KOReaderSyncActivity::performSync() {
     };
 
     remotePosition = mapRemoteProgress(remoteProgress);
+    primaryRemote.reset();
     if (hasAlternateProgress) {
+      primaryRemote = placesync::Remote{remoteProgress.progress, placeOf(remotePosition, remoteProgress.percentage)};
       const CrossPointPosition alternatePosition = mapRemoteProgress(alternateProgress);
       if (selectRemoteRecord(remotePosition, remoteProgress.percentage, alternatePosition,
                              alternateProgress.percentage) == RemoteRecordChoice::Alternate) {
@@ -326,6 +349,9 @@ void KOReaderSyncActivity::performUpload() {
     requestUpdate();
     return;
   }
+
+  const placesync::Place sent = placeOf(localPosition, localProgress.percentage);
+  autosync::recordSynced(epubPath, documentHash, sent, {localProgress.xpath, sent});
 
   {
     RenderLock lock(*this);
@@ -605,6 +631,9 @@ void KOReaderSyncActivity::render(RenderLock&&) {
     UITheme::drawCenteredText(renderer, screen, UI_10_FONT_ID, top,
                               state == UPLOAD_COMPLETE ? tr(STR_UPLOAD_SUCCESS) : tr(STR_ALREADY_SYNCED), true,
                               EpdFontFamily::BOLD);
+    if (clippingsFailed) {
+      UITheme::drawCenteredText(renderer, screen, UI_10_FONT_ID, top + 40, tr(STR_CLIPPING_SYNC_FAILED));
+    }
 
     const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_DONE), "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);

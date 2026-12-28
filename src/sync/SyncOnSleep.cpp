@@ -9,6 +9,7 @@
 #include <optional>
 #include <utility>
 
+#include "AutoSync.h"
 #include "SyncEngine.h"
 
 namespace {
@@ -16,7 +17,18 @@ struct SleepBook {
   std::string path;
   CrossPointPosition position;
   KOReaderProgress progress;  // filled by prepareSleepSync()
+  size_t bookBytes = 0;       // likewise
 };
+
+// For the record shared with the background sync.
+placesync::Place placeOf(const CrossPointPosition& position, const float pct) {
+  placesync::Place place;
+  place.spine = static_cast<uint16_t>(position.spineIndex);
+  place.hasOffset = position.hasVisibleTextOffset;
+  place.offset = position.visibleTextOffset;
+  place.pct = pct;
+  return place;
+}
 // Lives only between the reader's pre-sleep hook and syncOnSleep().
 std::optional<SleepBook> sleepBook;
 }  // namespace
@@ -96,6 +108,7 @@ bool syncEngine::prepareSleepSync() {
     sleepBook.reset();
     return false;
   }
+  sleepBook->bookBytes = epub->getBookSize();
   sleepBook->progress = localProgress("", sleepBook->path, epub.get(), sleepBook->position,
                                       ProgressMapper::toSavedProgress(epub, sleepBook->position));
   return true;
@@ -109,19 +122,37 @@ void syncEngine::syncOnSleep() {
 
   LOG_INF("SYNC", "Sync on sleep: contacting the server");
   const Pull remote = pull(book.path, false);
-  if (remote.documentHash.empty() || !remote.extensionsSynced) {
+  if (remote.documentHash.empty()) {
     LOG_ERR("SYNC", "Sync on sleep: stopped before progress");
     return;
   }
-  // Never move the server backwards without the user: a further remote position waits for a manual sync.
-  const bool upload = remote.result == KOReaderSyncClient::NOT_FOUND ||
-                      (remote.result == KOReaderSyncClient::OK && progress.percentage >= remote.remote.percentage);
+  if (remote.result != KOReaderSyncClient::OK && remote.result != KOReaderSyncClient::NOT_FOUND) {
+    LOG_INF("SYNC", "Sync on sleep: progress not uploaded (result=%d)", remote.result);
+    return;
+  }
+  const bool found = remote.result == KOReaderSyncClient::OK;
+  const placesync::Place local = placeOf(book.position, progress.percentage);
+  bool upload;
+  if (autosync::active()) {
+    // With the record, a deliberate step back is sent and a place only the server has is kept.
+    placesync::Remote there;
+    there.xpath = remote.remote.progress;
+    there.place.pct = remote.remote.percentage;
+    const bool named = found && (there.place.pct > 0.0f || !there.xpath.empty());
+    upload = autosync::sleepMayUpload(book.path, remote.documentHash, local, named ? &there : nullptr, book.bookBytes);
+  } else {
+    // Never move the server backwards without the user: a further remote position waits for a manual sync.
+    upload = !found || progress.percentage >= remote.remote.percentage;
+  }
   if (!upload) {
-    LOG_INF("SYNC", "Sync on sleep: progress not uploaded (result=%d remote=%.4f local=%.4f)", remote.result,
-            remote.remote.percentage, progress.percentage);
+    LOG_INF("SYNC", "Sync on sleep: progress not uploaded (remote=%.4f local=%.4f)", remote.remote.percentage,
+            progress.percentage);
     return;
   }
   progress.document = remote.documentHash;
   const KOReaderSyncClient::Error result = push(progress);
   LOG_INF("SYNC", "Sync on sleep: progress upload result=%d", result);
+  if (result == KOReaderSyncClient::OK) {
+    autosync::recordSynced(book.path, progress.document, local, {progress.progress, local});
+  }
 }

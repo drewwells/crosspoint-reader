@@ -1,0 +1,445 @@
+#include "AutoSync.h"
+
+#ifdef BOARD_HAS_PSRAM
+
+#include <Arduino.h>
+#include <BuildScratch.h>
+#include <CrossPointPosition.h>
+#include <Epub.h>
+#include <HalStorage.h>
+#include <KOReaderCredentialStore.h>
+#include <KOReaderSyncClient.h>
+#include <Logging.h>
+#include <ProgressMapper.h>
+#include <WiFi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
+
+#include "SyncEngine.h"
+#include "SyncRequest.h"
+#include "network/WifiService.h"
+
+namespace autosync {
+namespace {
+
+constexpr char STORE_PATH[] = "/.crosspoint/placesync.bin";
+constexpr char STORE_TMP_PATH[] = "/.crosspoint/placesync.bin.tmp";
+constexpr char STORE_BACKUP_PATH[] = "/.crosspoint/placesync.bin.bak";
+constexpr size_t STORE_CAP = 48 * 1024;
+// The task runs the mapper and one TLS request; it exists only while there is work.
+constexpr uint32_t TASK_STACK = 16384;
+constexpr uint32_t ACCOUNT_CHECK_MS = 500;
+constexpr uint32_t SAVE_DELAY_MS = 5000;
+
+// cardMutex is held across every card access made here, never across the network.
+// stateMutex guards what follows it and is only held briefly. Order: cardMutex, stateMutex.
+std::mutex cardMutex;
+std::mutex stateMutex;
+placesync::Store store;
+placesync::OpenBook openBook;
+placesync::Gate gate;
+ServerPlace offer;
+bool offerReady = false;
+bool dirty = false;
+bool dirtyUrgent = false;
+std::string account;
+std::string settings;  // changes with anything that could fix a refused sign-in
+
+std::atomic<bool> running{false};
+std::atomic<bool> stopped{false};
+std::atomic<int> suspended{0};
+wifiservice::Lease lease;  // main loop only
+
+struct Job {
+  std::string path;  // empty: only save the store
+  placesync::Entry snapshot;
+  bool open = false;
+  std::string settings;
+};
+
+void refreshAccount() {
+  std::string name;
+  std::string key;
+  if (KOREADER_STORE.hasCredentials()) {
+    name = SyncRequest::account();
+    key = name + '\n' + KOREADER_STORE.getMd5Password() +
+          static_cast<char>('0' + static_cast<int>(KOREADER_STORE.getMatchMethod())) +
+          static_cast<char>('0' + static_cast<int>(KOREADER_STORE.getServerType()));
+  }
+  std::lock_guard<std::mutex> lock(stateMutex);
+  account = std::move(name);
+  settings = std::move(key);
+}
+
+void save() {
+  std::lock_guard<std::mutex> card(cardMutex);
+  std::string data;
+  {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (!dirty) return;
+    dirty = dirtyUrgent = false;
+    data = store.encode();
+  }
+  Storage.ensureDirectoryExists("/.crosspoint");
+  bool written;
+  {
+    HalFile file;
+    written =
+        Storage.openFileForWrite("PSY", STORE_TMP_PATH, file) && file.write(data.data(), data.size()) == data.size();
+    if (written) file.flush();
+  }
+  if (!written || !Storage.replaceFile(STORE_TMP_PATH, STORE_PATH)) LOG_ERR("PSY", "Could not save the sync records");
+}
+
+class DeviceIo final : public placesync::Io {
+ public:
+  DeviceIo(const Job& job) : job(job) {}
+
+  placesync::Reply open(const placesync::Entry& entry, std::string& document,
+                        placesync::Tolerance& tolerance) override {
+    std::lock_guard<std::mutex> card(cardMutex);
+    if (cancelled()) return placesync::Reply::Cancelled;
+    if (!Storage.exists(entry.path.c_str())) return placesync::Reply::Unreadable;
+    epub = std::make_shared<Epub>(entry.path, "/.crosspoint");
+    // As the manual sync does: metadata only, and no cache rebuild when it is missing.
+    if (!epub->load(false, true)) return placesync::Reply::Unreadable;
+    document = syncEngine::documentId(entry.path);
+    if (document.empty()) return placesync::Reply::Unreadable;
+    this->document = document;
+    tolerance = placesync::toleranceFor(epub->getBookSize());
+    return placesync::Reply::Ok;
+  }
+
+  placesync::Reply fetch(const std::string& id, placesync::Remote& remote) override {
+    KOReaderProgress progress{};
+    const auto result = KOReaderSyncClient::getProgress(id, progress);
+    if (result == KOReaderSyncClient::NOT_FOUND) return placesync::Reply::None;
+    if (result != KOReaderSyncClient::OK) return failure(result);
+
+    std::lock_guard<std::mutex> card(cardMutex);
+    if (cancelled()) return placesync::Reply::Cancelled;
+    const float pct = progress.percentage > 0.0f ? std::min(progress.percentage, 1.0f) : 0.0f;
+    const CrossPointPosition position = ProgressMapper::toContentPosition(epub, {progress.progress, pct});
+    // An answer that names no place must not send the reader to the start.
+    if (!position.hasVisibleTextOffset && pct <= 0.0f) return placesync::Reply::None;
+    remote.xpath = progress.progress;
+    remote.place = {};
+    remote.place.pct = pct;
+    if (position.hasResolvedSpineIndex) {
+      remote.place.spine = static_cast<uint16_t>(position.spineIndex);
+      remote.place.hasOffset = position.hasVisibleTextOffset;
+      remote.place.offset = position.visibleTextOffset;
+    } else {
+      const int spine = epub->getSpineIndexForSize(static_cast<size_t>(pct * epub->getBookSize()));
+      remote.place.spine = static_cast<uint16_t>(std::max(0, spine));
+    }
+    return placesync::Reply::Ok;
+  }
+
+  placesync::Reply send(const placesync::Entry& entry, placesync::Remote& sent) override {
+    KOReaderProgress progress;
+    {
+      std::lock_guard<std::mutex> card(cardMutex);
+      if (cancelled()) return placesync::Reply::Cancelled;
+      CrossPointPosition position{entry.current.spine, entry.page, entry.pages};
+      position.hasResolvedSpineIndex = true;
+      position.hasVisibleTextOffset = entry.current.hasOffset;
+      position.visibleTextOffset = entry.current.offset;
+      const SavedProgressPosition saved = ProgressMapper::toSavedProgress(epub, position);
+      progress = syncEngine::localProgress(document, entry.path, epub.get(), position, saved);
+    }
+    if (cancelled()) return placesync::Reply::Cancelled;
+    const auto result = KOReaderSyncClient::updateProgress(progress);
+    if (result != KOReaderSyncClient::OK) return failure(result);
+    sent.xpath = progress.progress;
+    sent.place = entry.current;
+    sent.place.pct = progress.percentage;
+    return placesync::Reply::Ok;
+  }
+
+  bool cancelled() override {
+    if (stopped.load() || suspended.load() > 0) return true;
+    std::lock_guard<std::mutex> lock(stateMutex);
+    const placesync::Entry* live = store.find(job.path);
+    return !live || live->syncs != job.snapshot.syncs;
+  }
+
+ private:
+  static placesync::Reply failure(const KOReaderSyncClient::Error error) {
+    return error == KOReaderSyncClient::AUTH_FAILED || error == KOReaderSyncClient::NO_CREDENTIALS
+               ? placesync::Reply::Refused
+               : placesync::Reply::Retry;
+  }
+
+  const Job& job;
+  std::shared_ptr<Epub> epub;
+  std::string document;
+};
+
+void finish(const Job& job, const placesync::Outcome& outcome, const bool bookExists) {
+  using Kind = placesync::Outcome::Kind;
+  std::lock_guard<std::mutex> lock(stateMutex);
+  placesync::Entry* live = store.find(job.path);
+  if (!live || !placesync::apply(*live, job.snapshot, outcome)) return;
+  const bool isOpen = openBook.path == job.path;
+  switch (outcome.kind) {
+    case Kind::Cancelled:
+      return;
+    case Kind::Retry:
+      gate.failed(millis());
+      return;
+    case Kind::Refused:
+      gate.refused(job.settings);
+      return;
+    case Kind::Unreadable:
+      // A book that is there but will not load drops its pending place until the next turn.
+      if (bookExists) {
+        live->moved = false;
+      } else {
+        store.remove(job.path);
+      }
+      break;
+    case Kind::Follow:
+    case Kind::Ask:
+      gate.succeeded();
+      if (isOpen) {
+        offer = {job.path, outcome.remote, outcome.kind == Kind::Ask};
+        offerReady = true;
+        openBook.offering = true;
+      }
+      break;
+    default:
+      gate.succeeded();
+      break;
+  }
+  if (isOpen) openBook.fetchDue = false;
+  dirty = dirtyUrgent = true;
+}
+
+void run(const Job& job) {
+  if (job.path.empty()) {
+    save();
+    return;
+  }
+  // Loans of the framebuffer come and go on other tasks.
+  buildscratch::neverClaimOnThisTask();
+  DeviceIo io(job);
+  const placesync::Outcome outcome = placesync::sync(job.snapshot, job.open, io);
+  bool bookExists = true;
+  if (outcome.kind == placesync::Outcome::Kind::Unreadable) {
+    std::lock_guard<std::mutex> card(cardMutex);
+    bookExists = !stopped.load() && Storage.exists(job.path.c_str());
+  }
+  finish(job, outcome, bookExists);
+  if (!stopped.load()) save();
+  LOG_INF("PSY", "Sync done: result=%d, stack unused %u", static_cast<int>(outcome.kind),
+          static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+}
+
+void taskMain(void* argument) {
+  {
+    const std::unique_ptr<Job> job(static_cast<Job*>(argument));
+    run(*job);
+  }
+  running.store(false);
+  vTaskDelete(nullptr);
+}
+
+void start(std::unique_ptr<Job> job) {
+  running.store(true);
+  // Lowest priority, on the core that does not draw.
+  if (xTaskCreatePinnedToCore(taskMain, "placesync", TASK_STACK, job.get(), tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
+    running.store(false);
+    LOG_ERR("PSY", "Failed to start the sync task");
+    std::lock_guard<std::mutex> lock(stateMutex);
+    gate.failed(millis());
+    return;
+  }
+  job.release();  // the task owns it now
+}
+
+}  // namespace
+
+void begin() {
+  std::string data;
+  // The backup is what an interrupted replace leaves behind.
+  const bool read = Storage.readFileToString("PSY", STORE_PATH, STORE_CAP, data) ||
+                    Storage.readFileToString("PSY", STORE_BACKUP_PATH, STORE_CAP, data);
+  {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (read && !store.decode(data)) LOG_ERR("PSY", "Sync records unreadable; starting empty");
+  }
+  refreshAccount();
+}
+
+bool active() { return KOREADER_STORE.hasCredentials() && KOREADER_STORE.getAutoSync(); }
+
+void tick(const bool bluetoothFirst) {
+  if (stopped.load()) return;
+  const uint32_t now = millis();
+  static uint32_t accountCheckedAt = 0;
+  if (now - accountCheckedAt >= ACCOUNT_CHECK_MS) {
+    accountCheckedAt = now;
+    refreshAccount();
+  }
+  if (running.load()) return;
+
+  const bool enabled = active();
+  auto job = std::unique_ptr<Job>();
+  std::string due;
+  bool saveDue;
+  {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (enabled && !openBook.path.empty() && !store.find(openBook.path) && store.use(openBook.path, account)) {
+      openBook.fetchDue = true;
+      openBook.shown = false;  // wait for the page to report its place
+    }
+    if (enabled && !bluetoothFirst && suspended.load() == 0 && gate.allows(now, settings)) {
+      due = placesync::nextDue(store, account, openBook, now);
+    }
+    saveDue = dirty && (dirtyUrgent || now - openBook.movedAt >= SAVE_DELAY_MS);
+  }
+
+  // Held from when there is something to sync until it is done; the service joins and retries.
+  if (due.empty()) {
+    lease.drop();
+  } else {
+    lease.hold(wifiservice::Reason::Background);
+  }
+  const bool online =
+      !due.empty() && wifiservice::state() == wifiservice::State::Connected && WiFi.status() == WL_CONNECTED;
+  if (!online && !saveDue) return;
+
+  job = std::make_unique<Job>();
+  if (online) {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (const placesync::Entry* entry = store.find(due)) {
+      job->path = due;
+      job->snapshot = *entry;
+      job->open = openBook.path == due;
+      job->settings = settings;
+    }
+  }
+  start(std::move(job));
+}
+
+void bookOpened(const std::string& path) {
+  refreshAccount();
+  std::lock_guard<std::mutex> lock(stateMutex);
+  openBook = {};
+  openBook.path = path;
+  openBook.fetchDue = true;
+  offerReady = false;
+  if (account.empty()) return;
+  // Creating the entry even while switched off keeps records for the manual sync.
+  if (placesync::Entry* entry = store.use(path, account)) entry->held = false;
+}
+
+void pageShown(const std::string& path, const placesync::Place& place, const uint16_t page, const uint16_t pages,
+               const bool userMoved, const bool hadPlace) {
+  const bool enabled = active();
+  std::lock_guard<std::mutex> lock(stateMutex);
+  if (openBook.path != path) return;
+  if (userMoved) openBook.movedAt = millis();
+  placesync::Entry* entry = enabled ? store.find(path) : nullptr;
+  if (!entry) return;
+  openBook.shown = true;
+  const bool wasMoved = entry->moved;
+  const bool changed = userMoved || !placesync::samePage(entry->current, place) || entry->page != page;
+  placesync::shown(*entry, place, page, pages, userMoved, hadPlace);
+  if (changed) dirty = true;
+  if (entry->moved && !wasMoved) dirtyUrgent = true;
+}
+
+void bookClosed(const std::string& path) {
+  std::lock_guard<std::mutex> lock(stateMutex);
+  if (openBook.path != path) return;
+  openBook = {};
+  offerReady = false;
+  if (dirty) dirtyUrgent = true;
+}
+
+void bookMoved(const std::string& from, const std::string& to) {
+  std::lock_guard<std::mutex> lock(stateMutex);
+  store.rename(from, to);
+  if (openBook.path == from) openBook.path = to;
+  dirty = dirtyUrgent = true;
+}
+
+bool takeServerPlace(const std::string& path, ServerPlace& out) {
+  std::lock_guard<std::mutex> lock(stateMutex);
+  if (!offerReady || offer.path != path) return false;
+  offerReady = false;
+  out = offer;
+  return true;
+}
+
+namespace {
+void answered(const ServerPlace& place, void (*record)(placesync::Entry&, const placesync::Remote&)) {
+  std::lock_guard<std::mutex> lock(stateMutex);
+  if (openBook.path == place.path) openBook.offering = false;
+  if (placesync::Entry* entry = store.find(place.path)) {
+    record(*entry, place.remote);
+    dirty = dirtyUrgent = true;
+  }
+}
+}  // namespace
+
+void followed(const ServerPlace& place) { answered(place, placesync::followed); }
+
+void dismissed(const ServerPlace& place) { answered(place, placesync::dismissed); }
+
+void recordSynced(const std::string& path, const std::string& document, const placesync::Place& local,
+                  const placesync::Remote& remote) {
+  refreshAccount();
+  {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (account.empty()) return;
+    placesync::Entry* entry = store.use(path, account);
+    if (!entry) return;
+    entry->document = document;
+    placesync::recordSync(*entry, local, remote);
+    entry->current = local;
+    entry->hasPlace = true;
+    if (openBook.path == path) {
+      openBook.offering = false;
+      offerReady = false;
+    }
+    dirty = dirtyUrgent = true;
+    // The server answered: an earlier failure is over.
+    gate.succeeded();
+  }
+  save();
+}
+
+bool sleepMayUpload(const std::string& path, const std::string& document, const placesync::Place& local,
+                    const placesync::Remote* remote, const size_t bookBytes) {
+  if (!active()) return true;
+  refreshAccount();
+  std::lock_guard<std::mutex> lock(stateMutex);
+  const placesync::Entry* entry = store.find(path);
+  if (entry && (entry->account != account || !entry->synced || entry->document != document)) entry = nullptr;
+  return placesync::mayUploadAtSleep(entry, local, remote, placesync::toleranceFor(bookBytes));
+}
+
+void stop() {
+  stopped.store(true);
+  // Waits out a card step of the task; it never holds the card while on the network.
+  {
+    std::lock_guard<std::mutex> card(cardMutex);
+  }
+  lease.drop();
+  save();
+}
+
+Suspend::Suspend() { suspended++; }
+Suspend::~Suspend() { suspended--; }
+
+}  // namespace autosync
+
+#endif  // BOARD_HAS_PSRAM

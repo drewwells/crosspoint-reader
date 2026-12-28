@@ -4,6 +4,7 @@
 
 #include "activities/UiListActivity.h"
 #include "components/OptionPopup.h"
+#include "sync/AutoSync.h"
 
 /**
  * Submenu for KOReader Sync settings.
@@ -13,12 +14,18 @@ class KOReaderSettingsActivity final : public UiListActivity {
  public:
   explicit KOReaderSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput);
 
-  static constexpr int MENU_ITEMS = 13;
+#ifdef BOARD_HAS_PSRAM
+  static constexpr bool HAS_AUTO_SYNC = true;
+#else
+  static constexpr bool HAS_AUTO_SYNC = false;
+#endif
+  static constexpr int MENU_ITEMS = HAS_AUTO_SYNC ? 14 : 13;
 
   void render(RenderLock&&) override;
 
  private:
   OptionPopup optionPopup;
+  autosync::Suspend autoSyncPause;  // the account is being edited
 
   int listCount() const override;
   void buildScreen(UiScreen& screen) override;

@@ -24,7 +24,6 @@ void reclaim();
 uint8_t* claim(size_t minLen, size_t* lenOut = nullptr);
 void release(const uint8_t* p);
 
-
 // For a task that runs beside rendering: its claims fail and it allocates from the heap,
 // so it never holds the framebuffer past the end of a loan it knows nothing about.
 void neverClaimOnThisTask();

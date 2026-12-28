@@ -23,20 +23,36 @@ bool PersistableStoreBase::writeDocToFile(const char* path, const JsonDocument& 
   return true;
 }
 
+namespace {
+// A file that was read in full and is still no JSON. A failed or short read proves nothing.
+bool isDamaged(const char* path, const size_t bytesRead, const DeserializationError error) {
+  HalFile file;
+  if (!Storage.openFileForRead("PERSIST", path, file)) return false;
+  const size_t size = file.fileSize();
+  return size == 0 || (size == bytesRead && error != DeserializationError::NoMemory);
+}
+}  // namespace
+
 bool PersistableStoreBase::readDocFromFile(const char* path, JsonDocument& doc) {
+  // writeFile() replaces a file through two renames and keeps the previous one as .bak until both are done.
+  const std::string backup = std::string(path) + ".bak";
   if (!Storage.exists(path)) {
-    return false;  // Expected on first boot — not an error.
+    if (!Storage.exists(backup.c_str())) return false;  // Expected on first boot — not an error.
+    // If the rename fails, readFile() below still reads the backup.
+    if (!Storage.rename(backup.c_str(), path)) LOG_ERR("PERSIST", "Failed to restore %s", path);
   }
   String json = Storage.readFile(path);
-  if (json.isEmpty()) {
-    LOG_ERR("PERSIST", "Failed to read %s (empty)", path);
-    return false;
-  }
   auto error = deserializeJson(doc, json);
-  if (error) {
-    LOG_ERR("PERSIST", "JSON parse error in %s: %s", path, error.c_str());
-    return false;
+  if (!error) {
+    // The main file wins. A backup left beside it would replace it during the next save.
+    if (Storage.exists(path) && Storage.exists(backup.c_str())) Storage.remove(backup.c_str());
+    return true;
   }
+  LOG_ERR("PERSIST", "Failed to load %s: %s", path, error.c_str());
+  if (!Storage.exists(backup.c_str()) || !isDamaged(path, json.length(), error)) return false;
+  // Only a backup that parses may take the damaged file's place.
+  if (deserializeJson(doc, Storage.readFile(backup.c_str()))) return false;
+  if (!Storage.remove(path) || !Storage.rename(backup.c_str(), path)) LOG_ERR("PERSIST", "Failed to restore %s", path);
   return true;
 }
 

@@ -1,0 +1,22 @@
+# ArduinoJson 7.4.2 as pinned in platformio.ini, headers only.
+FetchContent_Declare(arduinojson GIT_REPOSITORY https://github.com/bblanchon/ArduinoJson.git GIT_TAG v7.4.2
+                     SOURCE_SUBDIR no-build)
+FetchContent_MakeAvailable(arduinojson)
+
+set(SD_CARD_DIR ${REPO_ROOT}/freeink-sdk/libs/hardware/SDCardManager)
+
+add_executable(StoreRecoveryTest
+  StoreRecoveryTest.cpp
+  ${REPO_ROOT}/lib/Serialization/PersistableStore.cpp
+  ${SD_CARD_DIR}/src/SDCardManager.cpp
+)
+target_include_directories(StoreRecoveryTest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/stubs
+  ${SD_CARD_DIR}/test/host/stubs
+  ${SD_CARD_DIR}/include
+  ${REPO_ROOT}/lib/Serialization
+)
+target_include_directories(StoreRecoveryTest SYSTEM PRIVATE ${arduinojson_SOURCE_DIR}/src)
+target_compile_options(StoreRecoveryTest PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/stubs/JsonString.h)
+target_link_libraries(StoreRecoveryTest PRIVATE crosspoint_test_common GTest::gtest_main)
+gtest_discover_tests(StoreRecoveryTest)

@@ -33,6 +33,9 @@ struct Seen {
 enum class Link : uint8_t { Pending, Up, Failed };
 enum class Scan : uint8_t { Running, Done, Failed };
 
+// Who asks. Background and Sleep do not join below 20% battery.
+enum class Reason : uint8_t { User, Background, Sleep };
+
 struct Inputs {
   // Who holds a connection request right now.
   bool user = false;          // the user started something that needs the network
@@ -66,11 +69,46 @@ enum class State : uint8_t {
   Blocked,  // Bluetooth, the card or the battery comes first
 };
 
+// Who holds a request and who has the radio. Not thread safe; the caller locks.
+class Requests {
+ public:
+  void hold(Reason reason);
+  void drop(Reason reason);
+  bool any() const { return count(Reason::User) + count(Reason::Background) + count(Reason::Sleep) > 0; }
+  // Background or sleep work is waiting, which a low battery refuses.
+  bool anyAutomatic() const { return count(Reason::Background) + count(Reason::Sleep) > 0; }
+
+  // Somebody else drives the radio. Ignored once sleeping: that screen is going away.
+  void borrow() { borrowed_++; }
+  // True when the last borrower gave the radio back.
+  bool giveBack();
+  bool serviceMayDrive(bool sleeping) const { return sleeping || borrowed_ == 0; }
+
+  // Somebody needs the radio off (Bluetooth). Ignored once sleeping, as above.
+  void yield() { yields_++; }
+  void unyield();
+  bool mustBeOff(bool sleeping) const { return !sleeping && yields_ > 0; }
+
+  // Sets user, background, sleep and userRequests.
+  void fill(Inputs& in) const;
+
+ private:
+  int count(const Reason reason) const { return held_[static_cast<int>(reason)]; }
+
+  int held_[3] = {};
+  int borrowed_ = 0;
+  int yields_ = 0;
+  uint32_t userRequests_ = 0;
+};
+
 class Policy {
  public:
   // Call before the first step and whenever the saved networks change.
   void setSaved(const std::vector<Network>& networks, const std::string& lastSsid);
   Action step(const Inputs& in, uint32_t nowMs);
+  // Whether the next steps need the radio. False between retries, so the caller can leave the
+  // CPU slow and the radio to others while a request is still held. Ignores `blocked`.
+  bool needsRadio(const Inputs& in, uint32_t nowMs) const;
   // The radio is back after somebody else drove it. `ssid` is empty without a link.
   void adopt(const std::string& ssid, uint32_t nowMs);
 
@@ -89,6 +127,7 @@ class Policy {
   Action joinNext(const Inputs& in, uint32_t now);
   Action fail(uint32_t now);
   Action radioOff(State state);
+  bool waiting(const Inputs& in, uint32_t now) const;
 
   std::vector<Network> saved_;
   std::string lastSsid_;

@@ -3,6 +3,7 @@
 #ifdef BOARD_HAS_PSRAM
 
 #include <Arduino.h>
+#include <HalMemory.h>
 #include <HalPowerManager.h>
 #include <Logging.h>
 #include <TrustedTime.h>
@@ -32,9 +33,7 @@ constexpr uint16_t LOW_BATTERY_PERCENT = 20;
 std::mutex radioMutex;
 std::mutex stateMutex;
 wifipolicy::Policy policy;
-int leases[3] = {};
-uint32_t userRequests = 0;
-int radioTaken = 0;
+wifipolicy::Requests requests;
 bool sleeping = false;
 bool stopped = false;
 bool radioBusy = false;
@@ -47,15 +46,20 @@ std::string publishedSsid;
 std::atomic<bool> claimed{false};
 TaskHandle_t task = nullptr;
 
-int count(const Reason reason) { return leases[static_cast<int>(reason)]; }
-bool anyLease() { return count(Reason::User) + count(Reason::Background) + count(Reason::Sleep) > 0; }
-
 void publish() {
   published = static_cast<State>(policy.state());
   publishedSsid = policy.ssid();
 }
 static_assert(static_cast<int>(State::Blocked) == static_cast<int>(wifipolicy::State::Blocked));
 static_assert(static_cast<int>(State::Failed) == static_cast<int>(wifipolicy::State::Failed));
+
+void logUse(const char* event) {
+  const auto internal = HalMemory::getInternalHeap();
+  const auto psram = HalMemory::getPsramHeap();
+  LOG_INF("WSVC", "%s: stack unused %u, internal min free %zu, largest %zu, PSRAM free %zu, min free %zu", event,
+          static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)), internal.minFreeBytes,
+          internal.largestBlockBytes, psram.freeBytes, psram.minFreeBytes);
+}
 
 void execute(const wifipolicy::Action& action) {
   switch (action.op) {
@@ -74,23 +78,28 @@ void execute(const wifipolicy::Action& action) {
       WiFi.disconnect();
       return;
     case wifipolicy::Op::RadioOff:
-      LOG_INF("WSVC", "Radio off");
       WiFi.scanDelete();
       WiFi.disconnect(true);
       WiFi.mode(WIFI_OFF);
+      logUse("Radio off");
       return;
   }
 }
 
-void poll(std::vector<wifipolicy::Seen>& seen, bool& scanning, bool& modemSleepDue) {
+void poll(std::vector<wifipolicy::Seen>& seen, bool& scanning, bool& modemSleepDue, bool& linked) {
   std::lock_guard<std::mutex> radio(radioMutex);
 
   wifipolicy::Inputs in;
   {
     std::lock_guard<std::mutex> lock(stateMutex);
-    if (stopped || (radioTaken > 0 && !sleeping)) return;
+    if (stopped || !requests.serviceMayDrive(sleeping)) return;
   }
   const wl_status_t status = WiFi.status();
+  // Also sees a link a screen made while it had the radio.
+  if ((status == WL_CONNECTED) != linked) {
+    linked = status == WL_CONNECTED;
+    if (linked) logUse("Connected");
+  }
   in.link = status == WL_CONNECTED                                      ? wifipolicy::Link::Up
             : status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL ? wifipolicy::Link::Failed
                                                                         : wifipolicy::Link::Pending;
@@ -113,19 +122,16 @@ void poll(std::vector<wifipolicy::Seen>& seen, bool& scanning, bool& modemSleepD
   bool restoreModemSleep = false;
   {
     std::lock_guard<std::mutex> lock(stateMutex);
-    in.user = count(Reason::User) > 0;
-    in.background = count(Reason::Background) > 0;
-    in.sleep = count(Reason::Sleep) > 0;
-    in.userRequests = userRequests;
+    requests.fill(in);
     in.sleeping = sleeping;
-    in.blocked = radioBusy;
+    in.blocked = radioBusy || requests.mustBeOff(sleeping);
     in.mayStart = mayStart;
     in.batteryLow = batteryLow;
     in.preferOff = preferOff;
     action = policy.step(in, millis());
     publish();
     // Transfers turn modem sleep off; an unused link gets it back.
-    if (anyLease()) {
+    if (requests.any()) {
       modemSleepDue = true;
     } else if (modemSleepDue && published == State::Connected) {
       modemSleepDue = false;
@@ -142,15 +148,16 @@ void taskLoop(void*) {
   std::vector<wifipolicy::Seen> seen;
   bool scanning = false;
   bool modemSleepDue = false;
+  bool linked = false;
   while (true) {
     bool idle;
     {
       std::lock_guard<std::mutex> lock(stateMutex);
-      idle = !anyLease() && published == State::Off;
+      idle = !requests.any() && published == State::Off;
     }
     // With the radio off and nobody asking, only a lease or a returned radio wakes the task.
     ulTaskNotifyTake(pdTRUE, idle ? portMAX_DELAY : pdMS_TO_TICKS(POLL_MS));
-    poll(seen, scanning, modemSleepDue);
+    poll(seen, scanning, modemSleepDue, linked);
   }
 }
 
@@ -208,8 +215,7 @@ void Lease::hold(const Reason reason) {
   reason_ = reason;
   {
     std::lock_guard<std::mutex> lock(stateMutex);
-    leases[static_cast<int>(reason)]++;
-    if (reason == Reason::User) userRequests++;
+    requests.hold(reason);
     // The last answer was for an earlier request.
     if (published != State::Connected) published = State::Connecting;
   }
@@ -221,7 +227,7 @@ void Lease::drop() {
   held_ = false;
   {
     std::lock_guard<std::mutex> lock(stateMutex);
-    leases[static_cast<int>(reason_)]--;
+    requests.drop(reason_);
   }
   wake();
 }
@@ -231,7 +237,7 @@ void Radio::take() {
   taken_ = true;
   std::lock_guard<std::mutex> radio(radioMutex);
   std::lock_guard<std::mutex> lock(stateMutex);
-  radioTaken++;
+  requests.borrow();
 }
 
 void Radio::give() {
@@ -242,11 +248,34 @@ void Radio::give() {
   const std::string network = up ? std::string(WiFi.SSID().c_str()) : std::string();
   {
     std::lock_guard<std::mutex> lock(stateMutex);
-    if (--radioTaken > 0 || stopped) return;
+    if (!requests.giveBack() || stopped) return;
     policy.adopt(network, millis());
     publish();
   }
   wake();
+}
+
+void Yield::take() {
+  if (taken_) return;
+  taken_ = true;
+  {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    requests.yield();
+  }
+  wake();
+}
+
+void Yield::give() {
+  if (!taken_) return;
+  taken_ = false;
+  std::lock_guard<std::mutex> lock(stateMutex);
+  requests.unyield();
+}
+
+bool radioIsOff() {
+  // Busy means a Wi-Fi call is in progress.
+  std::unique_lock<std::mutex> radio(radioMutex, std::try_to_lock);
+  return radio.owns_lock() && WiFi.getMode() == WIFI_MODE_NULL;
 }
 
 void begin() {
@@ -278,8 +307,8 @@ void tick(const MainLoop& loop) {
   std::string network;
   {
     std::lock_guard<std::mutex> lock(stateMutex);
-    needed = anyLease();
-    checkBattery = count(Reason::Background) + count(Reason::Sleep) > 0;
+    needed = requests.any();
+    checkBattery = requests.anyAutomatic();
     now = published;
     network = publishedSsid;
   }
@@ -299,17 +328,26 @@ void tick(const MainLoop& loop) {
 
   if (!loop.radioBusy) syncStore(needed, now, network);
 
+  bool claim;
+  {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    radioBusy = loop.radioBusy;
+    preferOff = loop.preferOff;
+    batteryLow = low;
+    wifipolicy::Inputs in;
+    requests.fill(in);
+    in.sleeping = sleeping;
+    in.batteryLow = low;
+    claim = !loop.radioBusy && !requests.mustBeOff(sleeping) && policy.needsRadio(in, millis());
+  }
+
   // The CPU must be at full speed before the task starts the radio.
-  const bool claim = needed && !loop.radioBusy;
   claimed.store(claim);
   powerManager.setRadioClaimed(claim);
   if (claim) powerManager.setPowerSaving(false);
 
   std::lock_guard<std::mutex> lock(stateMutex);
-  radioBusy = loop.radioBusy;
-  preferOff = loop.preferOff;
   mayStart = claim;
-  batteryLow = low;
 }
 
 bool claimsRadio() { return claimed.load(); }

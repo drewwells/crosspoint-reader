@@ -204,6 +204,7 @@ void WifiCredentialStore::setLastConnectedSsid(const std::string& ssid) {
     std::lock_guard<std::mutex> lock(credentialMutex);
     if (lastConnectedSsid == ssid) return;
     lastConnectedSsid = ssid;
+    revision_++;
   }
   saveToFile();
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <WifiPolicy.h>
+
 #include <cstdint>
 #include <string>
 
@@ -10,7 +12,13 @@
 namespace wifiservice {
 
 // Who asks. Background and Sleep do not join below 20% battery.
-enum class Reason : uint8_t { User, Background, Sleep };
+//
+// Keep a lease for as long as the work is wanted and drop it when it is done; a held lease
+// keeps the radio on once connected. After Failed there is nothing to do: the service retries
+// with growing waits, with the radio off and the CPU free to slow down in between, and dropping
+// and retaking a Background lease does not shorten the wait. Taking a User lease retries at
+// once. Blocked clears by itself too (Bluetooth, battery, card).
+using Reason = wifipolicy::Reason;
 
 #ifdef BOARD_HAS_PSRAM
 constexpr bool kPersists = true;
@@ -57,6 +65,22 @@ class Radio {
   bool taken_ = false;
 };
 
+// Held while Bluetooth is wanted on a screen of its own: the service turns the radio off and
+// leaves it off. Poll radioIsOff() before starting Bluetooth; neither call blocks.
+class Yield {
+ public:
+  Yield() = default;
+  ~Yield() { give(); }
+  Yield(const Yield&) = delete;
+  Yield& operator=(const Yield&) = delete;
+  void take();
+  void give();
+
+ private:
+  bool taken_ = false;
+};
+bool radioIsOff();
+
 void begin();  // once, from setup()
 
 State state();
@@ -85,6 +109,12 @@ class Radio {
   void take() {}
   void give() {}
 };
+class Yield {
+ public:
+  void take() {}
+  void give() {}
+};
+inline bool radioIsOff() { return true; }
 inline void begin() {}
 inline State state() { return State::Off; }
 inline std::string ssid() { return {}; }

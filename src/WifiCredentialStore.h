@@ -54,7 +54,7 @@ class WifiCredentialStore : public PersistableStore<WifiCredentialStore> {
   std::optional<WifiCredential> getCredentialAt(size_t index) const;
   std::optional<std::string> getSsidAt(size_t index) const;
   size_t getCredentialCount() const;
-  // Changes when the saved networks may have.
+  // Changes when the saved networks or the last connected one may have.
   uint32_t revision() const { return revision_.load(); }
   // Password-free snapshot for display/API consumers.
   std::vector<WifiCredentialSummary> getCredentialSummaries() const;

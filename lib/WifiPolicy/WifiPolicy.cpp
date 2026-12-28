@@ -4,6 +4,50 @@
 
 namespace wifipolicy {
 
+void Requests::hold(const Reason reason) {
+  held_[static_cast<int>(reason)]++;
+  if (reason == Reason::User) userRequests_++;
+}
+
+void Requests::drop(const Reason reason) {
+  if (count(reason) > 0) held_[static_cast<int>(reason)]--;
+}
+
+bool Requests::giveBack() {
+  if (borrowed_ > 0) borrowed_--;
+  return borrowed_ == 0;
+}
+
+void Requests::unyield() {
+  if (yields_ > 0) yields_--;
+}
+
+void Requests::fill(Inputs& in) const {
+  in.user = count(Reason::User) > 0;
+  in.background = count(Reason::Background) > 0;
+  in.sleep = count(Reason::Sleep) > 0;
+  in.userRequests = userRequests_;
+}
+
+// Between retries after a round that found no network.
+bool Policy::waiting(const Inputs& in, const uint32_t now) const {
+  if (failures_ == 0) return false;
+  // No retries at sleep: the reader is on its way down.
+  if (in.sleeping) return true;
+  constexpr size_t STEPS = sizeof(RETRY_MS) / sizeof(RETRY_MS[0]);
+  return now - failedAt_ < RETRY_MS[std::min<size_t>(failures_ - 1, STEPS - 1)];
+}
+
+bool Policy::needsRadio(const Inputs& in, const uint32_t now) const {
+  if (!(in.sleeping ? in.sleep : (in.user || in.background))) return false;
+  if (radioOn_) return true;
+  if (in.batteryLow && !in.user) return false;
+  if (savedKnown_ && saved_.empty()) return false;
+  // The next step forgets earlier failures for these.
+  const bool fresh = in.userRequests != userRequests_ || savedChanged_ || (in.sleeping && !sleeping_);
+  return fresh || !waiting(in, now);
+}
+
 const Network* Policy::find(const std::string& ssid) const {
   const auto it =
       std::find_if(saved_.begin(), saved_.end(), [&ssid](const Network& network) { return network.ssid == ssid; });
@@ -26,6 +70,7 @@ void Policy::adopt(const std::string& ssid, const uint32_t nowMs) {
   lost_ = false;
   idle_ = false;
   idleAt_ = nowMs;
+  if (!ssid.empty()) lastSsid_ = ssid;
   ssid_ = ssid;
   // Somebody else may have left the radio on; a later step turns it off if nothing asks.
   radioOn_ = true;
@@ -142,7 +187,7 @@ Action Policy::step(const Inputs& in, const uint32_t now) {
   if (!wanted) {
     // Sleep leaves a join in progress alone: its own work may ask for the link next.
     if (in.sleeping) return {};
-    failures_ = 0;
+    // Failures are kept: dropping and retaking a request does not skip the retry wait.
     return radioOff(State::Off);
   }
   if (in.batteryLow && !in.user) return radioOff(State::Blocked);
@@ -154,14 +199,9 @@ Action Policy::step(const Inputs& in, const uint32_t now) {
 
   switch (phase_) {
     case Phase::Rest: {
-      if (failures_ > 0) {
-        constexpr size_t STEPS = sizeof(RETRY_MS) / sizeof(RETRY_MS[0]);
-        const uint32_t wait = RETRY_MS[std::min<size_t>(failures_ - 1, STEPS - 1)];
-        // No retries at sleep: the reader is on its way down.
-        if (in.sleeping || now - failedAt_ < wait) {
-          state_ = State::Failed;
-          return {};
-        }
+      if (waiting(in, now)) {
+        state_ = State::Failed;
+        return {};
       }
       if (!in.mayStart) {
         state_ = State::Connecting;

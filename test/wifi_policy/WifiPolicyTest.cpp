@@ -306,3 +306,89 @@ TEST(WifiPolicy, SleepStartingMidJoinLetsItFinish) {
   rig.connects();
   EXPECT_EQ(rig.policy.state(), State::Connected);
 }
+
+TEST(WifiPolicy, RetryWaitSurvivesADroppedBackgroundRequest) {
+  Rig rig({{"home", "p1"}});
+  rig.in.background = true;
+  uint32_t wait = 0;
+  for (const uint32_t next : {5000u, 15000u, 30000u}) {
+    if (wait)
+      expectJoin(rig.step(wait), "home");
+    else
+      expectJoin(rig.step(), "home");
+    rig.fails();
+    EXPECT_EQ(rig.scanned({}).op, Op::RadioOff);
+    wait = next;
+    rig.in.background = false;
+    EXPECT_EQ(rig.step().op, Op::None);
+    EXPECT_EQ(rig.policy.state(), State::Off);
+    rig.in.background = true;
+    EXPECT_EQ(rig.step().op, Op::None);
+    EXPECT_EQ(rig.policy.state(), State::Failed);
+    EXPECT_FALSE(rig.policy.needsRadio(rig.in, rig.now));
+  }
+  EXPECT_TRUE(rig.policy.needsRadio(rig.in, rig.now + wait));
+  rig.ask();
+  EXPECT_TRUE(rig.policy.needsRadio(rig.in, rig.now));
+  expectJoin(rig.step(), "home");
+}
+
+TEST(WifiPolicy, NeedsNoRadioForWhatCannotStart) {
+  Rig rig;
+  EXPECT_FALSE(rig.policy.needsRadio(rig.in, rig.now));
+  rig.in.background = true;
+  EXPECT_TRUE(rig.policy.needsRadio(rig.in, rig.now));
+  rig.in.batteryLow = true;
+  EXPECT_FALSE(rig.policy.needsRadio(rig.in, rig.now));
+  Rig empty({}, "");
+  empty.ask();
+  EXPECT_FALSE(empty.policy.needsRadio(empty.in, empty.now));
+}
+
+TEST(WifiPolicy, ANetworkJoinedElsewhereBecomesLastUsed) {
+  Rig rig;
+  rig.policy.adopt("work", rig.now);
+  EXPECT_EQ(rig.step().op, Op::RadioOff);
+  rig.ask();
+  expectJoin(rig.step(), "work");
+}
+
+TEST(WifiRequests, CountsEachReason) {
+  Requests requests;
+  Inputs in;
+  requests.hold(Reason::User);
+  requests.hold(Reason::User);
+  requests.hold(Reason::Background);
+  requests.drop(Reason::User);
+  requests.fill(in);
+  EXPECT_TRUE(in.user);
+  EXPECT_TRUE(in.background);
+  EXPECT_FALSE(in.sleep);
+  EXPECT_EQ(in.userRequests, 2u);
+  requests.drop(Reason::User);
+  requests.drop(Reason::User);  // one too many is harmless
+  requests.drop(Reason::Background);
+  EXPECT_FALSE(requests.any());
+  requests.hold(Reason::Sleep);
+  EXPECT_TRUE(requests.anyAutomatic());
+}
+
+TEST(WifiRequests, BorrowedRadioComesBackWithTheLastBorrower) {
+  Requests requests;
+  requests.borrow();
+  requests.borrow();
+  EXPECT_FALSE(requests.serviceMayDrive(false));
+  EXPECT_TRUE(requests.serviceMayDrive(true));
+  EXPECT_FALSE(requests.giveBack());
+  EXPECT_TRUE(requests.giveBack());
+  EXPECT_TRUE(requests.serviceMayDrive(false));
+}
+
+TEST(WifiRequests, AYieldKeepsTheRadioOffExceptAtSleep) {
+  Requests requests;
+  requests.yield();
+  EXPECT_TRUE(requests.mustBeOff(false));
+  EXPECT_FALSE(requests.mustBeOff(true));
+  requests.unyield();
+  EXPECT_FALSE(requests.mustBeOff(false));
+}

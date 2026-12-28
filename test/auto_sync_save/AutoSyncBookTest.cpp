@@ -13,8 +13,8 @@
 #include "sync/SyncEngine.h"
 #include "sync/SyncRequest.h"
 
-// A different book put at the path of an earlier one. The server keeps places by file name,
-// so it goes on answering for that name with the earlier book's place.
+// New content at the path of an earlier book: another book, or a new copy of the same one. The server
+// keeps places by file name, so it goes on answering for that name: the reader asks.
 namespace {
 bool online = false;
 bool radioHeld = false;
@@ -76,15 +76,30 @@ class AutoSyncBook : public ::testing::Test {
     autosync::recordSynced(BOOK, "the file name", at(0.6f), {"earlier", at(0.6f)});
   }
 
-  // The other book is opened: it has no saved place, and nobody has turned a page yet.
-  static void openOtherBook() {
-    fakeCard::content = "another book";
+  // The new file is opened: it has no saved place, and nobody has turned a page yet.
+  static void openNewContent() {
+    fakeCard::content = "new content";
+    reopen();
+  }
+  static void reopen() {
     placesync::Place unsent;
     EXPECT_FALSE(autosync::bookOpened(BOOK, false, unsent));
     autosync::pageShown(BOOK, at(0.0f), 0, 50, false, false);
   }
 
-  static void expectLeftAlone() {
+  // The server's 60% is offered, not followed, and nothing has been sent.
+  static autosync::ServerPlace expectAsked() {
+    setOnline(true);
+    run();
+    autosync::ServerPlace incoming;
+    EXPECT_TRUE(autosync::takeServerPlace(BOOK, incoming));
+    EXPECT_TRUE(incoming.ask);
+    EXPECT_FLOAT_EQ(incoming.remote.place.pct, 0.6f);
+    EXPECT_EQ(fakeServer::sends, 0u);
+    return incoming;
+  }
+
+  static void expectQuiet() {
     setOnline(true);
     run();
     autosync::ServerPlace incoming;
@@ -93,39 +108,105 @@ class AutoSyncBook : public ::testing::Test {
   }
 };
 
-TEST_F(AutoSyncBook, ADifferentBookDoesNotTakeTheEarlierOnesUnsentPlace) {
+// The review's case: read to 60%, the same book re-exported, opened, one page turned.
+TEST_F(AutoSyncBook, ANewCopyIsOfferedTheServersPlaceAndOverwritesNothingBeforeTheAnswer) {
+  autosync::bookClosed(BOOK);
+  openNewContent();
+  expectAsked();
+  turnTo(0.01f);
+  run();
+  EXPECT_EQ(fakeServer::sends, 0u);
+  EXPECT_EQ(fakeServer::xpath, "earlier");
+}
+
+TEST_F(AutoSyncBook, AnotherBooksUnsentPlaceIsNotSentAndNothingMovesByItself) {
   turnTo(0.7f);
   autosync::bookClosed(BOOK);
-  openOtherBook();
-  expectLeftAlone();
+  openNewContent();
+  expectAsked();
 }
 
-TEST_F(AutoSyncBook, ADifferentBookIsNotMovedByTheServersPlaceForTheEarlierOne) {
+TEST_F(AutoSyncBook, AnUnansweredQuestionIsAskedAgain) {
   autosync::bookClosed(BOOK);
-  openOtherBook();
-  expectLeftAlone();
-  // Closed without a turn and opened again: still nothing saved, still nothing to follow.
+  openNewContent();
+  expectAsked();
+  // Closed without an answer and without a turn.
   autosync::bookClosed(BOOK);
+  expectQuiet();
   setOnline(false);
-  openOtherBook();
-  expectLeftAlone();
+  reopen();
+  expectAsked();
+  // Read on while unanswered, then closed: the closed book is not sent either.
+  turnTo(0.1f);
+  autosync::bookClosed(BOOK);
+  expectQuiet();
+  setOnline(false);
+  placesync::Place unsent;
+  autosync::bookOpened(BOOK, true, unsent);
+  autosync::pageShown(BOOK, at(0.1f), 1, 50, false, true);
+  expectAsked();
 }
 
-TEST_F(AutoSyncBook, ADifferentBookKeepsItsOwnPlaceOnceRead) {
+TEST_F(AutoSyncBook, NothingIsSentAtSleepWhileUnanswered) {
   autosync::bookClosed(BOOK);
-  openOtherBook();
+  openNewContent();
+  turnTo(0.6f);
+  const placesync::Remote remote{"earlier", at(0.6f)};
+  EXPECT_FALSE(autosync::sleepMayUpload(BOOK, "the file name", at(0.6f), &remote, 100000));
+}
+
+TEST_F(AutoSyncBook, AfterStayingTheNewPlaceWins) {
+  autosync::bookClosed(BOOK);
+  openNewContent();
+  autosync::dismissed(expectAsked());
   turnTo(0.1f);
-  setOnline(true);
   run();
   EXPECT_EQ(fakeServer::sends, 1u);
   EXPECT_EQ(fakeServer::xpath, "mine");
 }
 
+TEST_F(AutoSyncBook, AfterStayingWithoutATurnItIsNeitherMovedNorAskedAgain) {
+  autosync::bookClosed(BOOK);
+  openNewContent();
+  autosync::dismissed(expectAsked());
+  autosync::bookClosed(BOOK);
+  reopen();
+  expectQuiet();
+}
+
+TEST_F(AutoSyncBook, AfterGoingThereNothingIsAskedOrSent) {
+  autosync::bookClosed(BOOK);
+  openNewContent();
+  autosync::followed(expectAsked());
+  expectQuiet();
+}
+
+TEST_F(AutoSyncBook, WithNoPlaceOnTheServerThereIsNoQuestion) {
+  autosync::bookClosed(BOOK);
+  fakeServer::xpath.clear();
+  openNewContent();
+  expectQuiet();
+  turnTo(0.1f);
+  run();
+  EXPECT_EQ(fakeServer::sends, 1u);
+}
+
 TEST_F(AutoSyncBook, AClosedBookThatWasReplacedSendsNothing) {
   turnTo(0.7f);
   autosync::bookClosed(BOOK);
-  fakeCard::content = "another book";
-  expectLeftAlone();
+  fakeCard::content = "new content";
+  expectQuiet();
+}
+
+TEST_F(AutoSyncBook, AnUnreadableFileKeepsTheUnsentPlace) {
+  turnTo(0.7f);
+  autosync::bookClosed(BOOK);
+  fakeCard::content.clear();
+  expectQuiet();
+  fakeCard::content = "first book";
+  placesync::Place unsent;
+  EXPECT_TRUE(autosync::bookOpened(BOOK, false, unsent));
+  EXPECT_EQ(unsent.offset, at(0.7f).offset);
 }
 
 TEST_F(AutoSyncBook, TheSameBookStillGoesBackToItsUnsentPlace) {

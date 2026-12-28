@@ -56,7 +56,7 @@ Verdict decide(const Entry& entry, const Remote* remote, const Tolerance& tolera
   const bool agrees =
       entry.hasPlace && (matches(remote->place, entry.current, tolerance) || onPage(remote->place, entry.current));
   if (!entry.synced) {
-    if (!entry.hasPlace) return Verdict::Follow;
+    if (!entry.hasPlace) return entry.ask ? Verdict::Ask : Verdict::Follow;
     return agrees ? Verdict::Adopt : Verdict::Ask;
   }
   const bool server = remote->xpath != entry.remoteXPath && !matches(remote->place, entry.remote, tolerance);
@@ -80,15 +80,7 @@ bool replaced(Entry& entry, const std::string& content) {
   next.content = content;
   next.used = entry.used;
   next.syncs = entry.syncs + 1;
-  next.document = entry.document;
-  next.synced = entry.synced;
-  next.remote = entry.remote;
-  // An offset into the earlier book says nothing about this one.
-  next.remote.hasOffset = false;
-  next.remoteXPath = entry.remoteXPath;
-  next.sentXPath = entry.sentXPath;
-  next.sent = entry.sent;
-  next.sent.hasOffset = false;
+  next.ask = true;
   entry = std::move(next);
   return true;
 }
@@ -146,6 +138,7 @@ bool confirmSent(Entry& entry, const Remote& remote) {
   entry.remote = remote.place;
   entry.remoteXPath = remote.xpath;
   entry.sentXPath.clear();
+  entry.ask = false;
   return true;
 }
 
@@ -157,6 +150,7 @@ void recordSync(Entry& entry, const Place& local, const Remote& remote) {
   entry.sentXPath.clear();
   entry.moved = false;
   entry.held = false;
+  entry.ask = false;
   entry.syncs++;
 }
 
@@ -255,6 +249,7 @@ bool apply(Entry& live, const Entry& snapshot, const Outcome& outcome) {
       live.moved = movedSince && !samePage(live.current, done.local);
       live.held = false;
       live.sentXPath.clear();
+      live.ask = false;
       return true;
     case Outcome::Kind::Unchanged:
     case Outcome::Kind::Follow:
@@ -284,7 +279,9 @@ Entry* Store::use(const std::string& path, const std::string& account) {
   if (!entry) {
     if (entries_.size() >= MAX_ENTRIES) {
       const auto oldest = std::min_element(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) {
-        return a.moved != b.moved ? b.moved : a.used < b.used;
+        const bool keepA = a.moved || a.ask;
+        const bool keepB = b.moved || b.ask;
+        return keepA != keepB ? keepB : a.used < b.used;
       });
       entries_.erase(oldest);
     }
@@ -433,7 +430,7 @@ std::string Store::encode() const {
     putText(out, e.document, MAX_TEXT);
     putText(out, e.content, MAX_TEXT);
     putText(out, e.remoteXPath, MAX_TEXT);
-    put(out, (e.synced ? 1 : 0) | (e.hasPlace ? 2 : 0) | (e.moved ? 4 : 0) | (e.held ? 8 : 0), 1);
+    put(out, (e.synced ? 1 : 0) | (e.hasPlace ? 2 : 0) | (e.moved ? 4 : 0) | (e.held ? 8 : 0) | (e.ask ? 16 : 0), 1);
     putPlace(out, e.local);
     putPlace(out, e.remote);
     putPlace(out, e.current);
@@ -470,6 +467,7 @@ bool Store::decode(const std::string& data) {
     e.hasPlace = (flags & 2) != 0;
     e.moved = (flags & 4) != 0;
     e.held = (flags & 8) != 0;
+    e.ask = (flags & 16) != 0;
     e.local = in.place();
     e.remote = in.place();
     e.current = in.place();

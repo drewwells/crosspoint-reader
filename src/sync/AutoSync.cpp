@@ -144,16 +144,8 @@ class DeviceIo final : public placesync::Io {
     if (cancelled()) return placesync::Reply::Cancelled;
     if (!Storage.exists(entry.path.c_str())) return placesync::Reply::Unreadable;
     // A closed book may have been replaced since its place was noted.
-    const std::string content = KOReaderDocumentId::calculate(entry.path);
-    if (content.empty()) return placesync::Reply::Unreadable;
-    {
-      std::lock_guard<std::mutex> state(stateMutex);
-      placesync::Entry* live = store.find(job.path);
-      if (live && placesync::replaced(*live, content)) {
-        dirty = dirtyUrgent = true;
-        return placesync::Reply::Cancelled;
-      }
-    }
+    const placesync::Reply same = sameFile(entry.path);
+    if (same != placesync::Reply::Ok) return same;
     epub = std::make_shared<Epub>(entry.path, "/.crosspoint");
     // As the manual sync does: metadata only, and no cache rebuild when it is missing.
     if (!epub->load(false, true)) return placesync::Reply::Unreadable;
@@ -238,6 +230,18 @@ class DeviceIo final : public placesync::Io {
   }
 
  private:
+  // cardMutex held. Ok: the file at the path is still the record's. A changed file drops the
+  // record and cancels this sync.
+  placesync::Reply sameFile(const std::string& path) {
+    const std::string content = KOReaderDocumentId::calculate(path);
+    if (content.empty()) return placesync::Reply::Unreadable;
+    std::lock_guard<std::mutex> state(stateMutex);
+    placesync::Entry* live = store.find(job.path);
+    if (!live || !placesync::replaced(*live, content)) return placesync::Reply::Ok;
+    dirty = dirtyUrgent = true;
+    return placesync::Reply::Cancelled;
+  }
+
   static placesync::Reply failure(const KOReaderSyncClient::Error error) {
     return error == KOReaderSyncClient::AUTH_FAILED || error == KOReaderSyncClient::NO_CREDENTIALS
                ? placesync::Reply::Refused
@@ -546,6 +550,8 @@ bool sleepMayUpload(const std::string& path, const std::string& document, const 
   refreshAccount();
   std::lock_guard<std::mutex> lock(stateMutex);
   const placesync::Entry* entry = store.find(path);
+  // Unanswered after the file changed: nothing is sent over a place the server holds.
+  if (entry && entry->account == account && entry->ask && remote) return false;
   if (entry && (entry->account != account || !entry->synced || entry->document != document)) entry = nullptr;
   return placesync::mayUploadAtSleep(entry, local, remote, placesync::toleranceFor(bookBytes));
 }

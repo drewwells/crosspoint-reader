@@ -53,6 +53,9 @@ struct Entry {
   bool hasPlace = false;  // the reader holds a place of its own
   bool moved = false;     // the user navigated since the last sync: this is the pending place
   bool held = false;      // both sides moved on a closed book: waits until it is opened
+  // New content at the path: if the server holds a place, the user is asked before either
+  // side's place is used. Cleared by the next record.
+  bool ask = false;
   Place current;
   uint16_t page = 0;
   uint16_t pages = 0;
@@ -79,9 +82,9 @@ enum class Verdict : uint8_t {
 // `remote` is null when the server has no place for the book.
 Verdict decide(const Entry& entry, const Remote* remote, const Tolerance& tolerance);
 
-// `content` identifies the file now at the path; empty: not known. True: it is a different book
-// from the record's, which is dropped. What the server held for the earlier one stays known, so
-// that a server keeping places by file name does not move this one there.
+// `content` identifies the file now at the path; empty: not known. True: the file changed, so the
+// record is dropped. A server keeping places by file name may still hold the earlier one's, which
+// could be this book's or another's: the user is asked.
 bool replaced(Entry& entry, const std::string& content);
 // The book was opened with no saved place (cache cleared, file replaced or unreadable).
 // True: the record holds a place the server never got, and the reader should go back to it.

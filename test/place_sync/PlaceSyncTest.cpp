@@ -789,20 +789,31 @@ TEST(PlaceSync, TheShownPageIsJudgedOnceItsEndIsKnown) {
   EXPECT_EQ(checkShownPage(further, page, true), PageCheck::Wait);
 }
 
-TEST(PlaceSync, AnotherBookAtThePathIgnoresTheEarlierOnesLostUpload) {
+TEST(PlaceSync, NewContentAtThePathAsksUntilAnswered) {
   Server server;
   Device device(server);
   replaced(device.entry(), "first");
   settle(device, 5000);
-  server.loseAnswer = true;
-  device.turnTo(9000);
-  device.pause();
-  device.run();
   device.close();
   EXPECT_TRUE(replaced(device.entry(), "second"));
   device.open(0, false);
-  EXPECT_EQ(device.run(), Outcome::Kind::Unchanged);
-  EXPECT_FALSE(device.book.offering);
+  EXPECT_EQ(device.run(), Outcome::Kind::Ask);
+  // The answer never came, and the reader restarted.
   device.restart();
   EXPECT_FALSE(replaced(device.entry(), "second"));
+  device.open(0, false);
+  EXPECT_EQ(device.run(), Outcome::Kind::Ask);
+  EXPECT_EQ(server.sends, 0);
+  device.stay();
+  device.restart();
+  device.open(0, false);
+  EXPECT_EQ(device.run(), Outcome::Kind::Unchanged);
+}
+
+TEST(PlaceSync, AnUnansweredRecordIsNotTheOneEvicted) {
+  Store store;
+  replaced(*store.use("/asked.epub", "me"), "first");
+  replaced(*store.use("/asked.epub", "me"), "second");
+  for (size_t i = 0; i < Store::MAX_ENTRIES; i++) store.use("/" + std::to_string(i), "me");
+  EXPECT_NE(store.find("/asked.epub"), nullptr);
 }

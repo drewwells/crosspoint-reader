@@ -653,8 +653,14 @@ void logWindow() {
   portENTER_CRITICAL(&markLock);
   const uint32_t dropped = marksDropped;
   portEXIT_CRITICAL(&markLock);
-  LOG_INF("MEM", "Window low: %u bytes, region-min %u, sampler max gap %u ms, stack unused %u, dropped %u/%u",
+  size_t freeBytes = 0;
+  size_t largest = 0;
+  readInternal(freeBytes, largest);
+  LOG_INF("MEM",
+          "Window low: %u bytes, region-min %u, now free %u big %u, sampler max gap %u ms, stack unused %u, "
+          "dropped %u/%u",
           static_cast<unsigned>(low == UINT32_MAX ? 0 : low), static_cast<unsigned>(regionLow),
+          static_cast<unsigned>(freeBytes), static_cast<unsigned>(largest),
           static_cast<unsigned>(windowGapMs.exchange(0)), static_cast<unsigned>(uxTaskGetStackHighWaterMark(task)),
           static_cast<unsigned>(dropped), static_cast<unsigned>(reportsDropped.load()));
   heap_caps_monitor_local_minimum_free_size_start();

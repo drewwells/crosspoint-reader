@@ -23,6 +23,12 @@ constexpr char DEVICE_NAME[] = "CrossPoint";
 constexpr uint32_t MIN_FREE_FOR_TLS = 35000;
 constexpr uint32_t MIN_BLOCK_FOR_TLS = 20000;
 
+// A progress answer is a few hundred bytes. A larger one is a failed sync, not an allocation.
+constexpr size_t MAX_ANSWER = 8 * 1024;
+
+// For requests whose answer is only its status.
+bool discardBody(const uint8_t*, size_t) { return true; }
+
 // Apply the shared KOSync auth headers after begin(). x-auth-* is the native
 // KOSync scheme; Basic auth is added for Calibre-Web-Automated compatibility.
 void applyAuthHeaders(freeink::SecureHttpClient& http) {
@@ -73,7 +79,7 @@ KOReaderSyncClient::Error KOReaderSyncClient::authenticate() {
   }
   applyCustomHeaders(http);
   applyAuthHeaders(http);
-  const int httpCode = http.GET();
+  const int httpCode = http.GET(discardBody);
   http.end();
   lastHttpCode = httpCode;
 
@@ -114,7 +120,8 @@ KOReaderSyncClient::Error KOReaderSyncClient::createUser() {
   applyCustomHeaders(http);
   http.addHeader("Accept", "application/vnd.koreader.v1+json");
   http.addHeader("Content-Type", "application/json");
-  const int httpCode = http.sendRequest("POST", body);
+  const int httpCode =
+      http.sendRequest("POST", reinterpret_cast<const uint8_t*>(body.data()), body.size(), discardBody);
   http.end();
   lastHttpCode = httpCode;
 
@@ -147,10 +154,22 @@ KOReaderSyncClient::Error KOReaderSyncClient::getProgress(const std::string& doc
   }
   applyCustomHeaders(http);
   applyAuthHeaders(http);
-  const int httpCode = http.GET();
+  std::string answer;
+  bool tooLarge = false;
+  const int httpCode = http.GET([&answer, &tooLarge](const uint8_t* data, const size_t size) {
+    tooLarge = size > MAX_ANSWER - answer.size();
+    if (!tooLarge) answer.append(reinterpret_cast<const char*>(data), size);
+    return !tooLarge;
+  });
   lastHttpCode = httpCode;
 
   LOG_DBG("KOSync", "Get progress response: %d", httpCode);
+
+  if (tooLarge) {
+    LOG_ERR("KOSync", "Answer over %zu bytes", MAX_ANSWER);
+    http.end();
+    return SERVER_ERROR;
+  }
 
   if (httpCode <= 0) {
     http.end();
@@ -168,7 +187,7 @@ KOReaderSyncClient::Error KOReaderSyncClient::getProgress(const std::string& doc
 
   if (httpCode >= 200 && httpCode < 300) {
     JsonDocument doc;
-    const DeserializationError error = deserializeJson(doc, http.getString().c_str());
+    const DeserializationError error = deserializeJson(doc, answer.c_str());
     http.end();
 
     if (error) {
@@ -176,8 +195,11 @@ KOReaderSyncClient::Error KOReaderSyncClient::getProgress(const std::string& doc
       return JSON_ERROR;
     }
 
+    // An empty object is how the reference server says it has nothing for this book.
+    if (!doc["progress"].is<const char*>() && !doc["percentage"].is<float>()) return NOT_FOUND;
+
     outProgress.document = documentHash;
-    outProgress.progress = doc["progress"].as<std::string>();
+    outProgress.progress = doc["progress"] | "";
     normalizeEpubBodies(outProgress.progress);
     outProgress.percentage = doc["percentage"].as<float>();
     outProgress.device = doc["device"].as<std::string>();
@@ -284,7 +306,7 @@ KOReaderSyncClient::Error KOReaderSyncClient::updateProgress(const KOReaderProgr
   applyCustomHeaders(http);
   applyAuthHeaders(http);
   http.addHeader("Content-Type", "application/json");
-  const int httpCode = http.sendRequest("PUT", body);
+  const int httpCode = http.sendRequest("PUT", reinterpret_cast<const uint8_t*>(body.data()), body.size(), discardBody);
   http.end();
   lastHttpCode = httpCode;
 

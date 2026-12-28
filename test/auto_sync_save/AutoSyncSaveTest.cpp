@@ -97,6 +97,20 @@ TEST_F(AutoSyncSave, DamagedRecordsFallBackToTheBackup) {
   fakeCard::files.clear();
 }
 
+TEST_F(AutoSyncSave, AStaleBackupBesideGoodRecordsIsRemovedAtStart) {
+  const std::string old = recordsAt(4);
+  const std::string current = recordsAt(9);
+  fakeCard::files = {{RECORDS, current}, {RECORDS_BAK, old}};
+  autosync::begin();
+  EXPECT_EQ(unsentOffset(), 900u);
+  EXPECT_EQ(fakeCard::files.count(RECORDS_BAK), 0u);
+  // An identical one may share the file's clusters.
+  fakeCard::files = {{RECORDS, current}, {RECORDS_BAK, current}};
+  autosync::begin();
+  EXPECT_EQ(fakeCard::files.count(RECORDS_BAK), 1u);
+  fakeCard::files.clear();
+}
+
 TEST_F(AutoSyncSave, AFailedSaveIsTriedAgainUntilItWorks) {
   for (bool* failure : {&fakeCard::openFails, &fakeCard::shortWrite, &fakeCard::closeFails, &fakeCard::replaceFails}) {
     fakeCard::attempts = 0;

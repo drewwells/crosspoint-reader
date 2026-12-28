@@ -348,14 +348,21 @@ void start(std::unique_ptr<Job> job) {
 void begin() {
   std::string data;
   std::string backup;
+  bool stale = false;
   const bool read = Storage.readFileToString("PSY", STORE_PATH, STORE_CAP, data);
   // The backup is what an interrupted replace leaves behind.
   const bool readBackup = Storage.readFileToString("PSY", STORE_BACKUP_PATH, STORE_CAP, backup);
   {
     std::lock_guard<std::mutex> lock(stateMutex);
-    if (!(read && store.decode(data)) && !(readBackup && store.decode(backup)) && (read || readBackup))
+    if (read && store.decode(data)) {
+      // The next replace would put it back over the file for a moment. An identical one may be the
+      // same clusters after a cut rename, and stays.
+      stale = readBackup && backup != data;
+    } else if (!(readBackup && store.decode(backup)) && (read || readBackup)) {
       LOG_ERR("PSY", "Sync records unreadable; starting empty");
+    }
   }
+  if (stale) Storage.remove(STORE_BACKUP_PATH);
   refreshAccount();
 }
 

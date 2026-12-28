@@ -12,6 +12,7 @@
 #include <KOReaderDocumentId.h>
 #include <KOReaderSyncClient.h>
 #include <Logging.h>
+#include <MemProbe.h>
 #include <ProgressMapper.h>
 #include <WiFi.h>
 #include <freertos/FreeRTOS.h>
@@ -321,7 +322,10 @@ void run(const Job& job) {
 void taskMain(void* argument) {
   {
     const std::unique_ptr<Job> job(static_cast<Job*>(argument));
+    // A job with no path only saves the records.
+    MEMPROBE(if (!job->path.empty()) memprobe::set(memprobe::Step::Sync);)
     run(*job);
+    MEMPROBE(memprobe::clear(memprobe::Step::Sync);)
   }
   running.store(false);
   vTaskDelete(nullptr);

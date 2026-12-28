@@ -1,0 +1,520 @@
+#include "MemProbe.h"
+
+#if defined(CROSSPOINT_MEMPROBE) && CROSSPOINT_MEMPROBE
+
+#include <Arduino.h>
+#include <Logging.h>
+#include <WiFi.h>
+#include <esp_attr.h>
+#include <esp_cpu_utils.h>
+#include <esp_debug_helpers.h>
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include <atomic>
+#include <cstdio>
+
+#include "MemProbeLogic.h"
+
+#ifndef CROSSPOINT_MEMPROBE_LOW
+#define CROSSPOINT_MEMPROBE_LOW 60000
+#endif
+
+namespace memprobe {
+namespace {
+
+constexpr uint32_t CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+constexpr uint32_t PERIOD_MS = 5;
+constexpr uint32_t STACK_BYTES = 3072;
+// Above the app's tasks, below the Wi-Fi and lwIP tasks.
+constexpr UBaseType_t PRIORITY = 15;
+// Bounds the walk, which holds the heap lock with interrupts masked (watchdog: 300 ms).
+constexpr uint32_t MAX_WALK_BLOCKS = 6000;
+constexpr size_t MARKS = 64;
+constexpr size_t REPORTS = 6;
+constexpr size_t BACKTRACE = 8;
+constexpr uint32_t BASELINE_BOOT_MS = 30000;
+constexpr uint32_t BASELINE_WIFI_MS = 15000;
+constexpr size_t STEPS = static_cast<size_t>(Step::Count);
+constexpr const char* STEP_NAMES[STEPS] = {"sync",   "fetch", "send", "tls",    "jump", "build", "layout",
+                                           "render", "shot",  "web",  "upload", "scan", "join"};
+
+struct Mark {
+  uint32_t ms;
+  const char* what;  // flash string
+  char sign;         // '+' start, '-' end, ' ' event
+  uint16_t mask;
+  uint32_t freeBytes;
+  uint32_t low;
+  uint32_t largest;
+};
+
+enum class Kind : uint8_t { BaselineBoot, BaselineWifi, Start, First, Deeper, End };
+
+struct Report {
+  Kind kind;
+  uint16_t mask;  // Start: steps active then. End: every step seen during the episode.
+  uint32_t ms;
+  uint32_t freeBytes;
+  uint32_t walkUs;
+  uint32_t maxGapMs;
+  EpisodeTracker::Episode episode;
+  Census census;
+};
+
+struct Failure {
+  uint32_t ms;
+  uint32_t size;
+  uint32_t caps;
+  uint32_t freeBytes;
+  const char* function;
+  uint32_t pc[BACKTRACE];
+};
+
+StaticTask_t taskBuffer;
+StackType_t taskStack[STACK_BYTES];
+TaskHandle_t task = nullptr;
+
+std::atomic<uint8_t> active[STEPS];
+std::atomic<uint16_t> seen{0};  // steps entered since the sampler last looked
+std::atomic<uint32_t> lowSinceMark{UINT32_MAX};
+std::atomic<uint32_t> windowLow{UINT32_MAX};
+std::atomic<uint32_t> gotIpMs{0};
+
+// Marks: several tasks write, the main loop reads.
+portMUX_TYPE markLock = portMUX_INITIALIZER_UNLOCKED;
+Mark marks[MARKS];
+size_t markHead = 0;
+size_t markCount = 0;
+uint32_t marksDropped = 0;
+
+// Reports: the sampler writes, the main loop reads.
+Report reports[REPORTS];
+std::atomic<uint32_t> reportHead{0};
+std::atomic<uint32_t> reportTail{0};
+std::atomic<uint32_t> reportsDropped{0};
+
+// Sampler only.
+SizeTable sizeTable;
+Report working;
+Report deepest;
+
+portMUX_TYPE failLock = portMUX_INITIALIZER_UNLOCKED;
+DRAM_ATTR Failure firstFailure;
+DRAM_ATTR Failure lastFailure;
+DRAM_ATTR uint32_t failures = 0;
+
+uint32_t freeNow() { return heap_caps_get_free_size(CAPS); }
+
+void atomicMin(std::atomic<uint32_t>& target, const uint32_t value) {
+  uint32_t seenValue = target.load(std::memory_order_relaxed);
+  while (value < seenValue && !target.compare_exchange_weak(seenValue, value)) {
+  }
+}
+
+uint16_t stepMask() {
+  uint16_t mask = 0;
+  for (size_t i = 0; i < STEPS; i++) {
+    if (active[i].load()) mask |= 1u << i;
+  }
+  return mask;
+}
+
+void addMark(const char* what, const char sign) {
+  Mark mark;
+  mark.ms = millis();
+  mark.what = what;
+  mark.sign = sign;
+  mark.mask = stepMask();
+  mark.freeBytes = freeNow();
+  mark.low = std::min(lowSinceMark.exchange(UINT32_MAX), mark.freeBytes);
+  // Walks the heap under its lock, as the [MEM] line does.
+  mark.largest = heap_caps_get_largest_free_block(CAPS);
+  portENTER_CRITICAL(&markLock);
+  if (markCount < MARKS) {
+    marks[(markHead + markCount) % MARKS] = mark;
+    markCount++;
+  } else {
+    marksDropped++;
+  }
+  portEXIT_CRITICAL(&markLock);
+}
+
+struct Walk {
+  Census* census;
+  uint32_t blocks;
+};
+
+// Runs with the heap lock held: no allocation, no logging, no blocking.
+bool onBlock(walker_heap_into_t, walker_block_info_t block, void* context) {
+  auto* walk = static_cast<Walk*>(context);
+  if (walk->blocks >= MAX_WALK_BLOCKS) {
+    walk->census->truncated = true;
+    return false;
+  }
+  walk->blocks++;
+  addBlock(*walk->census, sizeTable, block.size, block.used);
+  return true;
+}
+
+void takeCensus(Report& report) {
+  report.census = {};
+  sizeTable = {};
+  Walk walk{&report.census, 0};
+  report.ms = millis();
+  report.freeBytes = freeNow();
+  const int64_t start = esp_timer_get_time();
+  heap_caps_walk(CAPS, onBlock, &walk);
+  report.walkUs = static_cast<uint32_t>(esp_timer_get_time() - start);
+  finishCensus(report.census, sizeTable);
+}
+
+void publish(const Report& report) {
+  const uint32_t tail = reportTail.load();
+  if (tail - reportHead.load() >= REPORTS) {
+    reportsDropped++;
+    return;
+  }
+  reports[tail % REPORTS] = report;
+  reportTail.store(tail + 1);
+}
+
+void sampler(void*) {
+  EpisodeTracker::Config config;
+  config.threshold = CROSSPOINT_MEMPROBE_LOW;
+  EpisodeTracker tracker(config);
+  uint16_t episodeSteps = 0;
+  bool haveDeepest = false;
+  bool bootBaseline = false;
+  bool wifiBaseline = false;
+  uint32_t lastMs = millis();
+  uint32_t maxGap = 0;
+
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(PERIOD_MS));
+    const uint32_t now = millis();
+    const uint32_t freeBytes = freeNow();
+    atomicMin(lowSinceMark, freeBytes);
+    atomicMin(windowLow, freeBytes);
+    const uint16_t mask = stepMask();
+    const uint16_t entered = seen.exchange(0);
+    if (tracker.active()) {
+      episodeSteps |= mask | entered;
+      maxGap = std::max(maxGap, now - lastMs);
+    }
+    lastMs = now;
+
+    bool walkNow = false;
+    switch (tracker.update(freeBytes, now, walkNow)) {
+      case EpisodeTracker::Event::Started:
+        episodeSteps = mask | entered;
+        maxGap = 0;
+        haveDeepest = false;
+        working = {};
+        working.kind = Kind::Start;
+        working.mask = mask;
+        working.ms = now;
+        working.freeBytes = freeBytes;
+        working.episode = tracker.episode();
+        publish(working);
+        if (walkNow) {
+          takeCensus(working);
+          working.kind = Kind::First;
+          working.mask = stepMask();
+          working.episode = tracker.episode();
+          publish(working);
+        }
+        break;
+      case EpisodeTracker::Event::Deeper:
+        // Only the deepest one is printed, when the episode ends.
+        takeCensus(deepest);
+        deepest.kind = Kind::Deeper;
+        deepest.mask = stepMask();
+        deepest.episode = tracker.episode();
+        haveDeepest = true;
+        break;
+      case EpisodeTracker::Event::Ended:
+        if (haveDeepest) publish(deepest);
+        working = {};
+        working.kind = Kind::End;
+        working.mask = episodeSteps;
+        working.ms = now;
+        working.freeBytes = freeBytes;
+        working.maxGapMs = maxGap;
+        working.episode = tracker.episode();
+        publish(working);
+        break;
+      case EpisodeTracker::Event::None:
+        break;
+    }
+
+    // Calm censuses to compare against: radio off after boot, and settled on Wi-Fi.
+    if (tracker.active() || mask != 0 || freeBytes <= config.threshold + config.hysteresis) continue;
+    const uint32_t ip = gotIpMs.load();
+    const bool bootDue = !bootBaseline && now >= BASELINE_BOOT_MS && ip == 0 && WiFi.getMode() == WIFI_MODE_NULL;
+    const bool wifiDue = !wifiBaseline && ip != 0 && now - ip >= BASELINE_WIFI_MS;
+    if (bootDue || wifiDue) {
+      working = {};
+      takeCensus(working);
+      working.kind = bootDue ? Kind::BaselineBoot : Kind::BaselineWifi;
+      publish(working);
+      (bootDue ? bootBaseline : wifiBaseline) = true;
+    }
+  }
+}
+
+void IRAM_ATTR onAllocFailed(const size_t size, const uint32_t caps, const char* function) {
+  Failure f{};
+  f.ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+  f.size = size;
+  f.caps = caps;
+  f.freeBytes = heap_caps_get_free_size(CAPS);
+  f.function = function;
+  esp_backtrace_frame_t frame{};
+  esp_backtrace_get_start(&frame.pc, &frame.sp, &frame.next_pc);
+  for (size_t i = 0; i < BACKTRACE && frame.next_pc != 0; i++) {
+    if (!esp_backtrace_get_next_frame(&frame)) break;
+    f.pc[i] = esp_cpu_process_stack_pc(frame.pc);
+  }
+  portENTER_CRITICAL_SAFE(&failLock);
+  if (failures == 0) firstFailure = f;
+  lastFailure = f;
+  failures++;
+  portEXIT_CRITICAL_SAFE(&failLock);
+}
+
+void onWifi(const arduino_event_id_t event, const arduino_event_info_t info) {
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_START:
+      note("wifi-sta-start");
+      break;
+    case ARDUINO_EVENT_WIFI_STA_STOP:
+      gotIpMs.store(0);
+      clear(Step::Join);
+      clear(Step::Scan);
+      note("wifi-sta-stop");
+      break;
+    case ARDUINO_EVENT_WIFI_AP_START:
+      note("wifi-ap-start");
+      break;
+    case ARDUINO_EVENT_WIFI_AP_STOP:
+      note("wifi-ap-stop");
+      break;
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+      note("wifi-connected");
+      break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      gotIpMs.store(millis() | 1);
+      clear(Step::Join);
+      note("wifi-got-ip");
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      gotIpMs.store(0);
+      // A join starts by leaving; that event must not end it.
+      if (info.wifi_sta_disconnected.reason != WIFI_REASON_ASSOC_LEAVE) clear(Step::Join);
+      note("wifi-disconnected");
+      break;
+    case ARDUINO_EVENT_WIFI_SCAN_DONE:
+      clear(Step::Scan);
+      note("wifi-scan-done");
+      break;
+    default:
+      break;
+  }
+}
+
+void maskNames(const uint16_t mask, char* out, const size_t size) {
+  size_t used = 0;
+  out[0] = '\0';
+  for (size_t i = 0; i < STEPS && used + 1 < size; i++) {
+    if (!(mask & (1u << i))) continue;
+    used += snprintf(out + used, size - used, "%s%s", used ? "," : "", STEP_NAMES[i]);
+  }
+  if (!out[0]) snprintf(out, size, "none");
+}
+
+void printCensus(const char* title, const Report& r) {
+  const Census& c = r.census;
+  LOG_INF("PRB", "census %s ep=%u t=%u free=%u walk=%uus used=%u/%u freeblk=%u/%u bigfree=%u%s", title,
+          static_cast<unsigned>(r.episode.id), static_cast<unsigned>(r.ms), static_cast<unsigned>(r.freeBytes),
+          static_cast<unsigned>(r.walkUs), static_cast<unsigned>(c.usedBlocks), static_cast<unsigned>(c.usedBytes),
+          static_cast<unsigned>(c.freeBlocks), static_cast<unsigned>(c.freeBytes), static_cast<unsigned>(c.largestFree),
+          c.truncated ? " TRUNCATED" : "");
+#define PRB_CLASS(i) static_cast<unsigned>(c.classCount[i]), static_cast<unsigned>(c.classBytes[i])
+  LOG_INF("PRB", " class n/bytes <=64 %u/%u <=256 %u/%u <=1K %u/%u <1.4K %u/%u 1.4-1.8K %u/%u <=4K %u/%u >4K %u/%u",
+          PRB_CLASS(0), PRB_CLASS(1), PRB_CLASS(2), PRB_CLASS(3), PRB_CLASS(4), PRB_CLASS(5), PRB_CLASS(6));
+#undef PRB_CLASS
+#define PRB_TOP(i) static_cast<unsigned>(c.top[i].size), static_cast<unsigned>(c.top[i].count)
+  LOG_INF("PRB", " top size x n: %ux%u %ux%u %ux%u %ux%u %ux%u %ux%u uncounted=%u", PRB_TOP(0), PRB_TOP(1), PRB_TOP(2),
+          PRB_TOP(3), PRB_TOP(4), PRB_TOP(5), static_cast<unsigned>(c.uncounted));
+#undef PRB_TOP
+  LOG_INF("PRB", " largest used: %u %u %u %u %u", static_cast<unsigned>(c.largestUsed[0]),
+          static_cast<unsigned>(c.largestUsed[1]), static_cast<unsigned>(c.largestUsed[2]),
+          static_cast<unsigned>(c.largestUsed[3]), static_cast<unsigned>(c.largestUsed[4]));
+}
+
+void printReport(const Report& r) {
+  char steps[96];
+  maskNames(r.mask, steps, sizeof(steps));
+  const auto& e = r.episode;
+  switch (r.kind) {
+    case Kind::Start:
+      LOG_INF("PRB", "ep %u start t=%u free=%u steps=%s", static_cast<unsigned>(e.id), static_cast<unsigned>(r.ms),
+              static_cast<unsigned>(r.freeBytes), steps);
+      break;
+    case Kind::End:
+      LOG_INF("PRB", "ep %u end t=%u ms=%u low=%u at=+%u walks=%u gap=%ums seen=%s", static_cast<unsigned>(e.id),
+              static_cast<unsigned>(r.ms), static_cast<unsigned>(e.endMs - e.startMs), static_cast<unsigned>(e.lowest),
+              static_cast<unsigned>(e.lowestMs - e.startMs), static_cast<unsigned>(e.walks),
+              static_cast<unsigned>(r.maxGapMs), steps);
+      break;
+    case Kind::First:
+      printCensus("first", r);
+      break;
+    case Kind::Deeper:
+      printCensus("deepest", r);
+      break;
+    case Kind::BaselineBoot:
+      printCensus("baseline-radio-off", r);
+      break;
+    case Kind::BaselineWifi:
+      printCensus("baseline-wifi", r);
+      break;
+  }
+}
+
+void printFailure(const char* which, const Failure& f) {
+  LOG_ERR("PRB", "alloc failed (%s) t=%u size=%u caps=0x%x free=%u in %s", which, static_cast<unsigned>(f.ms),
+          static_cast<unsigned>(f.size), static_cast<unsigned>(f.caps), static_cast<unsigned>(f.freeBytes),
+          f.function ? f.function : "?");
+  LOG_ERR("PRB", " backtrace 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x", f.pc[0], f.pc[1], f.pc[2], f.pc[3], f.pc[4],
+          f.pc[5], f.pc[6], f.pc[7]);
+}
+
+}  // namespace
+
+void enter(const Step step, const bool log) {
+  const auto i = static_cast<size_t>(step);
+  active[i]++;
+  seen.fetch_or(1u << i);
+  if (log) addMark(STEP_NAMES[i], '+');
+}
+
+void leave(const Step step, const bool log) {
+  const auto i = static_cast<size_t>(step);
+  // The mark is taken while the step still counts as active.
+  if (log) addMark(STEP_NAMES[i], '-');
+  active[i]--;
+}
+
+void set(const Step step) {
+  const auto i = static_cast<size_t>(step);
+  seen.fetch_or(1u << i);
+  if (active[i].exchange(1) == 0) addMark(STEP_NAMES[i], '+');
+}
+
+void clear(const Step step) {
+  const auto i = static_cast<size_t>(step);
+  if (active[i].load() == 0) return;
+  addMark(STEP_NAMES[i], '-');
+  active[i].store(0);
+}
+
+void note(const char* what) { addMark(what, ' '); }
+
+void begin() {
+  if (task) return;
+  heap_caps_register_failed_alloc_callback(onAllocFailed);
+  WiFi.onEvent(onWifi);
+  task = xTaskCreateStaticPinnedToCore(sampler, "memprobe", STACK_BYTES, nullptr, PRIORITY, taskStack, &taskBuffer, 1);
+  LOG_INF("PRB", "memory probe on: low mark %u, every %u ms, static %u bytes",
+          static_cast<unsigned>(CROSSPOINT_MEMPROBE_LOW), static_cast<unsigned>(PERIOD_MS),
+          static_cast<unsigned>(sizeof(taskStack) + sizeof(taskBuffer) + sizeof(marks) + sizeof(reports) +
+                                sizeof(working) + sizeof(deepest) + sizeof(sizeTable)));
+}
+
+void poll() {
+  static uint32_t failuresPrinted = 0;
+  Failure first;
+  Failure last;
+  portENTER_CRITICAL(&failLock);
+  const uint32_t count = failures;
+  first = firstFailure;
+  last = lastFailure;
+  portEXIT_CRITICAL(&failLock);
+  if (count != failuresPrinted) {
+    if (failuresPrinted == 0) printFailure("first", first);
+    if (count > 1) printFailure("latest", last);
+    LOG_ERR("PRB", "failed allocations so far: %u", static_cast<unsigned>(count));
+    failuresPrinted = count;
+  }
+
+  for (size_t n = 0; n < MARKS; n++) {
+    Mark mark;
+    portENTER_CRITICAL(&markLock);
+    const bool have = markCount > 0;
+    if (have) {
+      mark = marks[markHead];
+      markHead = (markHead + 1) % MARKS;
+      markCount--;
+    }
+    portEXIT_CRITICAL(&markLock);
+    if (!have) break;
+    char steps[96];
+    maskNames(mark.mask, steps, sizeof(steps));
+    LOG_INF("PRB", "mark t=%u %s%c free=%u low=%u big=%u steps=%s", static_cast<unsigned>(mark.ms), mark.what,
+            mark.sign, static_cast<unsigned>(mark.freeBytes), static_cast<unsigned>(mark.low),
+            static_cast<unsigned>(mark.largest), steps);
+  }
+
+  uint32_t head = reportHead.load();
+  while (head != reportTail.load()) {
+    printReport(reports[head % REPORTS]);
+    reportHead.store(++head);
+  }
+}
+
+void logWindow() {
+  const uint32_t low = windowLow.exchange(UINT32_MAX);
+  portENTER_CRITICAL(&markLock);
+  const uint32_t dropped = marksDropped;
+  portEXIT_CRITICAL(&markLock);
+  LOG_INF("MEM", "Window low: %u bytes, probe stack unused %u, dropped marks %u reports %u",
+          static_cast<unsigned>(low == UINT32_MAX ? 0 : low),
+          static_cast<unsigned>(task ? uxTaskGetStackHighWaterMark(task) : 0), static_cast<unsigned>(dropped),
+          static_cast<unsigned>(reportsDropped.load()));
+}
+
+}  // namespace memprobe
+
+// The handshake lives in the SDK; the linker routes it through here (see env x4pro-memprobe).
+extern "C" {
+int __real_wolfSSL_connect(void* ssl);
+void __real_wolfSSL_free(void* ssl);
+int wolfSSL_get_error(void* ssl, int ret);
+
+int __wrap_wolfSSL_connect(void* ssl) {
+  memprobe::set(memprobe::Step::Tls);
+  const int ret = __real_wolfSSL_connect(ssl);
+  constexpr int SUCCESS = 1;
+  constexpr int WANT_READ = 2;
+  constexpr int WANT_WRITE = 3;
+  if (ret == SUCCESS) {
+    memprobe::clear(memprobe::Step::Tls);
+  } else {
+    const int error = wolfSSL_get_error(ssl, ret);
+    if (error != WANT_READ && error != WANT_WRITE) memprobe::clear(memprobe::Step::Tls);
+  }
+  return ret;
+}
+
+// A handshake given up on (timeout, abort) ends here.
+void __wrap_wolfSSL_free(void* ssl) {
+  memprobe::clear(memprobe::Step::Tls);
+  __real_wolfSSL_free(ssl);
+}
+}
+
+#endif

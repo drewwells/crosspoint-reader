@@ -14,6 +14,7 @@
 #include <LibraryBuilder.h>
 #include <Logging.h>
 #include <MD5Builder.h>
+#include <MemProbe.h>
 #include <Memory.h>
 #include <ResumableFetch.h>
 #include <SecureHttpClient.h>
@@ -424,6 +425,11 @@ void CrossPointWebServer::begin(GfxRenderer& renderer) {
   // and PWAs on other origins can use the HTTP API. Preflight OPTIONS requests
   // are answered in handleNotFound().
   server->enableCORS(true);
+  // First in the chain, so it also covers the handlers behind the others.
+  MEMPROBE(server->addMiddleware([](WebServer&, Middleware::Callback next) {
+    const memprobe::Scope probe(memprobe::Step::Web);
+    return next();
+  });)
 
   // Redirect captive-portal checks to the home page so the OS opens it (see
   // https://en.wikipedia.org/wiki/Captive_portal#Detection). This runs before
@@ -1026,6 +1032,7 @@ void CrossPointWebServer::handleUpload(UploadState& state) const {
   const HTTPUpload& upload = server->upload();
 
   if (upload.status == UPLOAD_FILE_START) {
+    MEMPROBE(memprobe::set(memprobe::Step::Upload);)
     // Reset watchdog - this is the critical 1% crash point
     resetTaskWatchdogIfSubscribed();
 
@@ -1204,6 +1211,8 @@ void CrossPointWebServer::handleUpload(UploadState& state) const {
     state.error = "Upload aborted";
     LOG_DBG("WEB", "Upload aborted");
   }
+  MEMPROBE(if (upload.status == UPLOAD_FILE_END || upload.status == UPLOAD_FILE_ABORTED)
+               memprobe::clear(memprobe::Step::Upload);)
 }
 
 void CrossPointWebServer::handleUploadPost(UploadState& state) const {

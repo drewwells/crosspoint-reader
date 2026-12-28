@@ -1,4 +1,6 @@
 #pragma once
+#include <MemProbe.h>
+
 #include <deque>
 #include <functional>
 #include <memory>
@@ -38,6 +40,7 @@ class Section {
   // doubling past 1024 pages needs 24 KB contiguous, and a failed allocation aborts. The deque
   // (like the parser's anchor list) takes one ~0.5 KB node as soon as the build starts.
   struct BuildContext {
+    MEMPROBE(const memprobe::Scope probe{memprobe::Step::Build};)
     std::unique_ptr<ChapterHtmlSlimParser> parser;
     std::deque<PageLutEntry> lut;
     std::string parsePath;

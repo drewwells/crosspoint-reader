@@ -251,10 +251,12 @@ void Radio::give() {
   std::lock_guard<std::mutex> radio(radioMutex);
   const bool up = WiFi.status() == WL_CONNECTED;
   const std::string network = up ? std::string(WiFi.SSID().c_str()) : std::string();
+  // Kept in memory only, to rejoin this network while the screen still wants it.
+  const std::string password = up ? std::string(WiFi.psk().c_str()) : std::string();
   {
     std::lock_guard<std::mutex> lock(stateMutex);
     if (!requests.giveBack() || stopped) return;
-    policy.adopt(network, millis());
+    policy.adopt(network, millis(), password);
     publish();
   }
   wake();

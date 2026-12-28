@@ -441,9 +441,14 @@ TEST(WifiPolicyOpen, AHandPickedOpenLinkStaysUpAndIsNotRejoined) {
   rig.ask();
   EXPECT_EQ(rig.step().op, Op::None);
   EXPECT_EQ(rig.policy.state(), State::Connected);
+  // The screen that picked it is done with it.
+  rig.in.user = false;
+  rig.step();
+  rig.step(PICK_GRACE_MS);
   EXPECT_FALSE(rig.policy.mayRejoin());
   rig.in.link = Link::Pending;
   EXPECT_EQ(rig.step().op, Op::Drop);  // no grace for the driver to come back
+  rig.ask();
   expectJoin(rig.step(), "home");
 }
 
@@ -470,4 +475,70 @@ TEST(WifiPolicyOpen, TurnedOffMidJoinAbandonsTheOpenNetwork) {
   rig.policy.setAutoJoinOpen(false);
   EXPECT_EQ(rig.step().op, Op::Drop);
   expectJoin(rig.step(), "home");
+}
+
+namespace {
+// A network picked by hand on a screen that then keeps its request.
+void pickAndHold(Rig& rig, const char* ssid, const char* password) {
+  rig.policy.adopt(ssid, rig.now, password);
+  rig.ask();
+  rig.in.link = Link::Up;
+  rig.step();
+}
+
+Action dropLink(Rig& rig) {
+  rig.in.link = Link::Pending;
+  rig.step();
+  EXPECT_TRUE(rig.policy.mayRejoin());
+  return rig.step(LINK_LOST_MS);
+}
+}  // namespace
+
+TEST(WifiPolicyPick, UnsavedNetworkIsRejoinedAfterADrop) {
+  Rig rig;
+  pickAndHold(rig, "guest", "secret");
+  EXPECT_EQ(dropLink(rig).op, Op::Drop);
+  const Action again = rig.step();
+  expectJoin(again, "guest");
+  EXPECT_EQ(again.network.password, "secret");
+}
+
+TEST(WifiPolicyPick, NeverMovesToAnotherSavedNetworkWhileHeld) {
+  Rig rig;
+  pickAndHold(rig, "guest", "");
+  dropLink(rig);
+  expectJoin(rig.step(), "guest");
+  EXPECT_EQ(rig.fails().op, Op::RadioOff);
+  expectJoin(rig.step(RETRY_MS[0]), "guest");
+}
+
+TEST(WifiPolicyPick, WorksWithNoSavedNetworkAtAll) {
+  Rig rig({}, "");
+  pickAndHold(rig, "guest", "secret");
+  dropLink(rig);
+  EXPECT_TRUE(rig.policy.needsRadio(rig.in, rig.now));
+  expectJoin(rig.step(), "guest");
+}
+
+TEST(WifiPolicyPick, SurvivesTheHandOverBetweenScreens) {
+  Rig rig;
+  pickAndHold(rig, "guest", "secret");
+  rig.in.user = false;
+  rig.step();
+  rig.ask();
+  rig.step(PICK_GRACE_MS);
+  dropLink(rig);
+  expectJoin(rig.step(), "guest");
+}
+
+TEST(WifiPolicyPick, EndsWithTheRequest) {
+  Rig rig;
+  pickAndHold(rig, "guest", "secret");
+  rig.in.user = false;
+  rig.step();
+  rig.step(PICK_GRACE_MS);
+  rig.in.link = Link::Pending;
+  EXPECT_EQ(rig.step().op, Op::Drop);
+  rig.ask();
+  EXPECT_EQ(rig.step().op, Op::Scan);  // saved networks only again
 }

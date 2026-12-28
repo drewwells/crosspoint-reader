@@ -18,6 +18,8 @@ constexpr uint32_t SCAN_RETRY_MS = 500;
 constexpr uint8_t SCAN_TRIES = 4;
 constexpr uint32_t LINK_LOST_MS = 10000;  // the driver reconnects by itself first
 constexpr uint32_t IDLE_OFF_MS = 3 * 60 * 1000;
+// How long a hand-picked network waits for the next user request before it is let go.
+constexpr uint32_t PICK_GRACE_MS = 2000;
 constexpr uint32_t RETRY_MS[] = {5000, 15000, 30000, 60000, 120000, 300000};
 
 struct Network {
@@ -108,13 +110,15 @@ class Policy {
   // Saved networks without a password are joined only when this is on. Off at first.
   void setAutoJoinOpen(bool on);
   // Whether the current link may be joined again by itself once it drops.
-  bool mayRejoin() const { return phase_ != Phase::Connected || find(ssid_) != nullptr; }
+  bool mayRejoin() const { return phase_ != Phase::Connected || picked(ssid_) || find(ssid_) != nullptr; }
   Action step(const Inputs& in, uint32_t nowMs);
   // Whether the next steps need the radio. False between retries, so the caller can leave the
   // CPU slow and the radio to others while a request is still held. Ignores `blocked`.
   bool needsRadio(const Inputs& in, uint32_t nowMs) const;
-  // The radio is back after somebody else drove it. `ssid` is empty without a link.
-  void adopt(const std::string& ssid, uint32_t nowMs);
+  // The radio is back after somebody else drove it. `ssid` is empty without a link. A network
+  // named here was picked by hand: while a user request is held, only that one is joined,
+  // whether or not it is saved.
+  void adopt(const std::string& ssid, uint32_t nowMs, const std::string& password = {});
 
   State state() const { return state_; }
   // The network being joined or joined; empty otherwise.
@@ -127,6 +131,11 @@ class Policy {
   // Picks the networks that may be joined automatically.
   void applySaved();
   const Network* find(const std::string& ssid) const;
+  // True once a user request has been seen for the pick, and until that request ends.
+  bool pickActive() const { return pickAsked_ && !pick_.ssid.empty(); }
+  bool picked(const std::string& ssid) const { return pickActive() && pick_.ssid == ssid; }
+  void dropPick();
+  void trackPick(const Inputs& in, uint32_t now);
   Action beginRound(const Inputs& in, uint32_t now);
   Action startScan(uint32_t now);
   Action join(const Network& network, const Inputs& in, uint32_t now);
@@ -162,6 +171,10 @@ class Policy {
   uint32_t lostAt_ = 0;
   bool idle_ = false;
   uint32_t idleAt_ = 0;
+  Network pick_;  // hand-picked network, empty without one
+  bool pickAsked_ = false;
+  bool pickUnwanted_ = false;
+  uint32_t pickUnwantedAt_ = 0;
 };
 
 }  // namespace wifipolicy

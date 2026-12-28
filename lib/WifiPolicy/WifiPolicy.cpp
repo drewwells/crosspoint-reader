@@ -43,7 +43,7 @@ bool Policy::needsRadio(const Inputs& in, const uint32_t now) const {
   if (!(in.sleeping ? in.sleep : (in.user || in.background))) return false;
   if (radioOn_) return true;
   if (in.batteryLow && !in.user) return false;
-  if (savedKnown_ && saved_.empty()) return false;
+  if (savedKnown_ && saved_.empty() && !pickActive()) return false;
   // The next step forgets earlier failures for these.
   const bool fresh = in.userRequests != userRequests_ || savedChanged_ || (in.sleeping && !sleeping_);
   return fresh || !waiting(in, now);
@@ -80,7 +80,31 @@ void Policy::applySaved() {
   saved_ = std::move(usable);
 }
 
-void Policy::adopt(const std::string& ssid, const uint32_t nowMs) {
+void Policy::dropPick() {
+  pick_ = {};
+  pickAsked_ = false;
+  pickUnwanted_ = false;
+}
+
+// A pick lasts as long as the request it was made for. The screen that picked hands over to
+// the screen that asked, so a short moment without a request does not end it.
+void Policy::trackPick(const Inputs& in, const uint32_t now) {
+  if (pick_.ssid.empty()) return;
+  if (in.sleeping) return dropPick();
+  if (in.user) {
+    pickAsked_ = true;
+    pickUnwanted_ = false;
+    return;
+  }
+  if (!pickAsked_) return;
+  if (!pickUnwanted_) pickUnwantedAt_ = now;
+  pickUnwanted_ = true;
+  if (now - pickUnwantedAt_ >= PICK_GRACE_MS) dropPick();
+}
+
+void Policy::adopt(const std::string& ssid, const uint32_t nowMs, const std::string& password) {
+  dropPick();
+  if (!ssid.empty()) pick_ = {ssid, password};
   failures_ = 0;
   lost_ = false;
   idle_ = false;
@@ -134,6 +158,7 @@ Action Policy::join(const Network& network, const Inputs& in, const uint32_t now
 }
 
 Action Policy::joinNext(const Inputs& in, const uint32_t now) {
+  if (pickActive()) return fail(now);
   if (in.sleeping && tried_.size() >= SLEEP_MAX_JOINS) return fail(now);
   if (!scanned_) return startScan(now);
   while (!candidates_.empty()) {
@@ -148,6 +173,8 @@ Action Policy::beginRound(const Inputs& in, const uint32_t now) {
   tried_.clear();
   candidates_.clear();
   scanned_ = false;
+  // Only the hand-picked network: switching would move the address a screen is showing.
+  if (pickActive()) return join(pick_, in, now);
   // The last used network is tried without a scan, which also reaches a hidden one. At sleep,
   // with several saved, a scan first avoids waiting out a network that is not there.
   if (!(in.sleeping && saved_.size() > 1)) {
@@ -169,6 +196,7 @@ Action Policy::step(const Inputs& in, const uint32_t now) {
   // Sleep work gets its own attempt, whatever failed before it.
   if (in.sleeping && !sleeping_) failures_ = 0;
   sleeping_ = in.sleeping;
+  trackPick(in, now);
 
   if (in.blocked) return radioOff(wanted ? State::Blocked : State::Off);
 
@@ -202,7 +230,10 @@ Action Policy::step(const Inputs& in, const uint32_t now) {
     if (in.sleeping) return {};
     if (!idle_) idleAt_ = now;
     idle_ = true;
-    if (lost_ || in.preferOff || now - idleAt_ >= IDLE_OFF_MS) return radioOff(State::Off);
+    if (lost_ || in.preferOff || now - idleAt_ >= IDLE_OFF_MS) {
+      dropPick();
+      return radioOff(State::Off);
+    }
     return {};
   }
 
@@ -217,7 +248,7 @@ Action Policy::step(const Inputs& in, const uint32_t now) {
     state_ = State::Connecting;
     return {};
   }
-  if (saved_.empty()) return radioOff(State::Failed);
+  if (saved_.empty() && !pickActive()) return radioOff(State::Failed);
 
   switch (phase_) {
     case Phase::Rest: {
@@ -271,7 +302,7 @@ Action Policy::step(const Inputs& in, const uint32_t now) {
     }
 
     case Phase::Joining: {
-      if (savedChanged) {
+      if (savedChanged && !picked(ssid_)) {
         const Network* network = find(ssid_);
         if (!network || network->password != password_) {
           // Edited or forgotten mid-join: start over with what is saved now.

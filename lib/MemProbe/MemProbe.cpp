@@ -9,6 +9,7 @@
 #include <esp_cpu_utils.h>
 #include <esp_debug_helpers.h>
 #include <esp_heap_caps.h>
+#include <esp_memory_utils.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -36,6 +37,11 @@ constexpr size_t MARKS = 64;
 // An episode makes up to four; the main loop can be busy for seconds.
 constexpr size_t REPORTS = 12;
 constexpr size_t BACKTRACE = 8;
+constexpr size_t ALLOCS = 24;
+constexpr size_t ALLOC_MIN = 4096;
+constexpr size_t ALLOC_BACKTRACE = 8;
+constexpr size_t TASK_NAME = 12;
+constexpr size_t LARGEST_PRINTED = 8;
 constexpr uint32_t BASELINE_BOOT_MS = 30000;
 constexpr uint32_t BASELINE_WIFI_MS = 15000;
 constexpr size_t STEPS = static_cast<size_t>(Step::Count);
@@ -50,6 +56,17 @@ struct Mark {
   uint32_t freeBytes;
   uint32_t low;
   uint32_t largest;
+};
+
+// One internal allocation of ALLOC_MIN bytes or more. seq 0 = empty.
+struct Alloc {
+  uint32_t seq;
+  uint32_t ms;
+  uint32_t size;
+  uint32_t caps;
+  uint32_t address;
+  uint32_t pc[ALLOC_BACKTRACE];
+  char task[TASK_NAME];
 };
 
 enum class Kind : uint8_t { BaselineBoot, BaselineWifi, Start, First, Deeper, End };
@@ -83,6 +100,14 @@ std::atomic<uint16_t> seen{0};  // steps entered since the sampler last looked
 std::atomic<uint32_t> lowSinceMark{UINT32_MAX};
 std::atomic<uint32_t> windowLow{UINT32_MAX};
 std::atomic<uint32_t> gotIpMs{0};
+std::atomic<uint32_t> windowGapMs{0};
+uint32_t regionLow = 0;  // main loop only
+
+// Written by any task that allocates, also with the flash cache off: internal RAM only.
+portMUX_TYPE allocLock = portMUX_INITIALIZER_UNLOCKED;
+DRAM_ATTR Alloc allocs[ALLOCS];
+DRAM_ATTR uint32_t allocSeq = 0;
+DRAM_ATTR volatile bool allocsOn = false;
 
 // Marks: several tasks write, the main loop reads.
 portMUX_TYPE markLock = portMUX_INITIALIZER_UNLOCKED;
@@ -103,6 +128,9 @@ struct Buffers {
   Report working;
   Report deepest;
   SizeTable sizeTable;
+  // Main loop only: the calm census later ones are compared with.
+  Census baseline;
+  bool hasBaseline;
 };
 Buffers* buffers = nullptr;
 
@@ -112,6 +140,12 @@ DRAM_ATTR Failure lastFailure;
 DRAM_ATTR uint32_t failures = 0;
 
 uint32_t freeNow() { return heap_caps_get_free_size(CAPS); }
+
+void atomicMax(std::atomic<uint32_t>& target, const uint32_t value) {
+  uint32_t seenValue = target.load(std::memory_order_relaxed);
+  while (value > seenValue && !target.compare_exchange_weak(seenValue, value)) {
+  }
+}
 
 void atomicMin(std::atomic<uint32_t>& target, const uint32_t value) {
   uint32_t seenValue = target.load(std::memory_order_relaxed);
@@ -134,10 +168,12 @@ void addMark(const char* what, const char sign) {
   mark.what = what;
   mark.sign = sign;
   mark.mask = stepMask();
-  mark.freeBytes = freeNow();
+  // One call for both, so they belong together. Walks the heap under its lock.
+  multi_heap_info_t info;
+  heap_caps_get_info(&info, CAPS);
+  mark.freeBytes = info.total_free_bytes;
+  mark.largest = info.largest_free_block;
   mark.low = std::min(lowSinceMark.exchange(UINT32_MAX), mark.freeBytes);
-  // Walks the heap under its lock, as the [MEM] line does.
-  mark.largest = heap_caps_get_largest_free_block(CAPS);
   portENTER_CRITICAL(&markLock);
   if (markCount < MARKS) {
     buffers->marks[(markHead + markCount) % MARKS] = mark;
@@ -154,14 +190,16 @@ struct Walk {
 };
 
 // Runs with the heap lock held: no allocation, no logging, no blocking.
-bool onBlock(walker_heap_into_t, walker_block_info_t block, void* context) {
+bool onBlock(walker_heap_into_t heap, walker_block_info_t block, void* context) {
   auto* walk = static_cast<Walk*>(context);
   if (walk->blocks >= MAX_WALK_BLOCKS) {
     walk->census->truncated = true;
     return false;
   }
   walk->blocks++;
-  addBlock(*walk->census, buffers->sizeTable, block.size, block.used);
+  // The address malloc handed out: light poisoning puts 8 bytes in front of it.
+  addBlock(*walk->census, buffers->sizeTable, heap.start, reinterpret_cast<uint32_t>(block.ptr) + 8, block.size,
+           block.used);
   return true;
 }
 
@@ -212,6 +250,7 @@ void sampler(void*) {
       episodeSteps |= mask | entered;
       maxGap = std::max(maxGap, now - lastMs);
     }
+    atomicMax(windowGapMs, now - lastMs);
     lastMs = now;
 
     bool walkNow = false;
@@ -273,6 +312,36 @@ void sampler(void*) {
   }
 }
 
+// Return addresses, innermost first.
+void IRAM_ATTR backtrace(uint32_t* pc, const size_t count) {
+  esp_backtrace_frame_t frame{};
+  esp_backtrace_get_start(&frame.pc, &frame.sp, &frame.next_pc);
+  for (size_t i = 0; i < count && frame.next_pc != 0; i++) {
+    if (!esp_backtrace_get_next_frame(&frame)) break;
+    pc[i] = esp_cpu_process_stack_pc(frame.pc);
+  }
+}
+
+void IRAM_ATTR __attribute__((noinline)) recordAlloc(const void* ptr, const size_t size, const uint32_t caps) {
+  if (!allocsOn || size < ALLOC_MIN || !ptr || !esp_ptr_internal(ptr)) return;
+  Alloc a{};
+  a.ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+  a.size = size;
+  a.caps = caps;
+  a.address = reinterpret_cast<uint32_t>(ptr);
+  // The first entries are the probe's own; addr2line names them.
+  backtrace(a.pc, ALLOC_BACKTRACE);
+  const TaskHandle_t current = xTaskGetCurrentTaskHandle();
+  static DRAM_ATTR const char ISR[] = "isr";
+  static DRAM_ATTR const char BOOT[] = "boot";
+  const char* name = xPortInIsrContext() ? ISR : current ? pcTaskGetName(current) : BOOT;
+  for (size_t i = 0; i + 1 < TASK_NAME && name[i]; i++) a.task[i] = name[i];
+  portENTER_CRITICAL_SAFE(&allocLock);
+  a.seq = ++allocSeq;
+  allocs[(a.seq - 1) % ALLOCS] = a;
+  portEXIT_CRITICAL_SAFE(&allocLock);
+}
+
 void IRAM_ATTR onAllocFailed(const size_t size, const uint32_t caps, const char* function) {
   Failure f{};
   f.ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
@@ -280,12 +349,7 @@ void IRAM_ATTR onAllocFailed(const size_t size, const uint32_t caps, const char*
   f.caps = caps;
   f.freeBytes = heap_caps_get_free_size(CAPS);
   f.function = function;
-  esp_backtrace_frame_t frame{};
-  esp_backtrace_get_start(&frame.pc, &frame.sp, &frame.next_pc);
-  for (size_t i = 0; i < BACKTRACE && frame.next_pc != 0; i++) {
-    if (!esp_backtrace_get_next_frame(&frame)) break;
-    f.pc[i] = esp_cpu_process_stack_pc(frame.pc);
-  }
+  backtrace(f.pc, BACKTRACE);
   portENTER_CRITICAL_SAFE(&failLock);
   if (failures == 0) firstFailure = f;
   lastFailure = f;
@@ -359,9 +423,74 @@ void printCensus(const char* title, const Report& r) {
   LOG_INF("PRB", " top size x n: %ux%u %ux%u %ux%u %ux%u %ux%u %ux%u uncounted=%u", PRB_TOP(0), PRB_TOP(1), PRB_TOP(2),
           PRB_TOP(3), PRB_TOP(4), PRB_TOP(5), static_cast<unsigned>(c.uncounted));
 #undef PRB_TOP
-  LOG_INF("PRB", " largest used: %u %u %u %u %u", static_cast<unsigned>(c.largestUsed[0]),
-          static_cast<unsigned>(c.largestUsed[1]), static_cast<unsigned>(c.largestUsed[2]),
-          static_cast<unsigned>(c.largestUsed[3]), static_cast<unsigned>(c.largestUsed[4]));
+  for (const Region& region : c.regions) {
+    if (region.start == 0) continue;
+    LOG_INF("PRB", " region 0x%x used %u/%u free %u big %u", static_cast<unsigned>(region.start),
+            static_cast<unsigned>(region.usedBlocks), static_cast<unsigned>(region.usedBytes),
+            static_cast<unsigned>(region.freeBytes), static_cast<unsigned>(region.largestFree));
+  }
+  const bool isBaseline = r.kind == Kind::BaselineBoot || r.kind == Kind::BaselineWifi;
+  const Census* base = !isBaseline && buffers->hasBaseline ? &buffers->baseline : nullptr;
+  for (size_t i = 0; i < LARGEST_PRINTED && c.largest[i].size != 0; i++) {
+    const Block& block = c.largest[i];
+    const char* state = "";
+    if (base) {
+      const Seen seenState = seenIn(*base, block);
+      state = seenState == Seen::New ? " NEW" : seenState == Seen::InBaseline ? " base" : " ?";
+    }
+    LOG_INF("PRB", " big%u addr=0x%x size=%u%s", static_cast<unsigned>(i), static_cast<unsigned>(block.address),
+            static_cast<unsigned>(block.size), state);
+  }
+  if (base) {
+#define PRB_DELTA(i)                                                         \
+  static_cast<int>(c.classCount[i]) - static_cast<int>(base->classCount[i]), \
+      static_cast<int>(c.classBytes[i]) - static_cast<int>(base->classBytes[i])
+    LOG_INF("PRB", " vs baseline <=64 %d/%d <=256 %d/%d <=1K %d/%d <1.4K %d/%d 1.4-1.8K %d/%d <=4K %d/%d >4K %d/%d",
+            PRB_DELTA(0), PRB_DELTA(1), PRB_DELTA(2), PRB_DELTA(3), PRB_DELTA(4), PRB_DELTA(5), PRB_DELTA(6));
+#undef PRB_DELTA
+  }
+  if (isBaseline) {
+    buffers->baseline = c;
+    buffers->hasBaseline = true;
+  }
+}
+
+void printAllocs() {
+  static uint32_t printed = 0;
+  // Bounded, so that a task that keeps allocating cannot hold the main loop here.
+  for (size_t n = 0; n < ALLOCS; n++) {
+    Alloc a{};
+    portENTER_CRITICAL(&allocLock);
+    const uint32_t newest = allocSeq;
+    const uint32_t lost = newest - printed > ALLOCS ? newest - printed - ALLOCS : 0;
+    printed += lost;
+    if (printed < newest) a = allocs[printed++ % ALLOCS];
+    portEXIT_CRITICAL(&allocLock);
+    if (lost) LOG_INF("PRB", "alloc records lost: %u", static_cast<unsigned>(lost));
+    if (a.seq == 0) return;
+    LOG_INF("PRB", "alloc #%u t=%u size=%u caps=0x%x addr=0x%x task=%s bt 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x",
+            static_cast<unsigned>(a.seq), static_cast<unsigned>(a.ms), static_cast<unsigned>(a.size),
+            static_cast<unsigned>(a.caps), static_cast<unsigned>(a.address), a.task, a.pc[0], a.pc[1], a.pc[2], a.pc[3],
+            a.pc[4], a.pc[5], a.pc[6], a.pc[7]);
+  }
+}
+
+// Which of the alloc records fall in an episode, or up to 2 s before it.
+void printEpisodeAllocs(const EpisodeTracker::Episode& e) {
+  uint32_t first = 0;
+  uint32_t last = 0;
+  uint32_t bytes = 0;
+  portENTER_CRITICAL(&allocLock);
+  for (const Alloc& a : allocs) {
+    if (a.seq == 0 || a.ms + 2000 < e.startMs || a.ms > e.endMs) continue;
+    if (first == 0 || a.seq < first) first = a.seq;
+    if (a.seq > last) last = a.seq;
+    bytes += a.size;
+  }
+  portEXIT_CRITICAL(&allocLock);
+  LOG_INF("PRB", "ep %u allocs of %u+ bytes: #%u..#%u, %u bytes (0 = none recorded)", static_cast<unsigned>(e.id),
+          static_cast<unsigned>(ALLOC_MIN), static_cast<unsigned>(first), static_cast<unsigned>(last),
+          static_cast<unsigned>(bytes));
 }
 
 void printReport(const Report& r) {
@@ -378,6 +507,7 @@ void printReport(const Report& r) {
               static_cast<unsigned>(r.ms), static_cast<unsigned>(e.endMs - e.startMs), static_cast<unsigned>(e.lowest),
               static_cast<unsigned>(e.lowestMs - e.startMs), static_cast<unsigned>(e.walks),
               static_cast<unsigned>(r.maxGapMs), steps);
+      printEpisodeAllocs(e);
       break;
     case Kind::First:
       printCensus("first", r);
@@ -403,6 +533,11 @@ void printFailure(const char* which, const Failure& f) {
 }
 
 }  // namespace
+
+// For the wrappers below, which live outside the namespace.
+inline __attribute__((always_inline)) void recordFromWrap(const void* ptr, const size_t size, const uint32_t caps) {
+  recordAlloc(ptr, size, caps);
+}
 
 void enter(const Step step, const bool log) {
   const auto i = static_cast<size_t>(step);
@@ -441,11 +576,14 @@ void begin() {
     return;
   }
   heap_caps_register_failed_alloc_callback(onAllocFailed);
+  allocsOn = true;
+  heap_caps_monitor_local_minimum_free_size_start();
   WiFi.onEvent(onWifi);
   task = xTaskCreateStaticPinnedToCore(sampler, "memprobe", STACK_BYTES, nullptr, PRIORITY, taskStack, &taskBuffer, 1);
-  LOG_INF("PRB", "memory probe on: low mark %u, every %u ms, task %u bytes internal, buffers %u bytes PSRAM",
+  LOG_INF("PRB", "memory probe on: low mark %u, every %u ms, %u bytes internal, buffers %u bytes PSRAM",
           static_cast<unsigned>(CROSSPOINT_MEMPROBE_LOW), static_cast<unsigned>(PERIOD_MS),
-          static_cast<unsigned>(sizeof(taskStack) + sizeof(taskBuffer)), static_cast<unsigned>(sizeof(Buffers)));
+          static_cast<unsigned>(sizeof(taskStack) + sizeof(taskBuffer) + sizeof(allocs)),
+          static_cast<unsigned>(sizeof(Buffers)));
 }
 
 void poll() {
@@ -482,6 +620,9 @@ void poll() {
             static_cast<unsigned>(mark.largest), steps);
   }
 
+  // Before the reports, so an episode's records are above its end line.
+  printAllocs();
+
   uint32_t head = reportHead.load();
   while (head != reportTail.load()) {
     printReport(buffers->reports[head % REPORTS]);
@@ -489,18 +630,83 @@ void poll() {
   }
 }
 
+void closeWindow() {
+  if (!task) return;
+  // The sum of each region's own low since the last window: never misses a dip, may overstate it.
+  regionLow = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+  // Puts the since-boot low back for the [MEM] line.
+  heap_caps_monitor_local_minimum_free_size_stop();
+}
+
+void readInternal(size_t& freeBytes, size_t& largestBlock) {
+  multi_heap_info_t info;
+  heap_caps_get_info(&info, MALLOC_CAP_INTERNAL);
+  freeBytes = info.total_free_bytes;
+  largestBlock = info.largest_free_block;
+}
+
 void logWindow() {
+  if (!task) return;
   const uint32_t low = windowLow.exchange(UINT32_MAX);
   portENTER_CRITICAL(&markLock);
   const uint32_t dropped = marksDropped;
   portEXIT_CRITICAL(&markLock);
-  LOG_INF("MEM", "Window low: %u bytes, probe stack unused %u, dropped marks %u reports %u",
-          static_cast<unsigned>(low == UINT32_MAX ? 0 : low),
-          static_cast<unsigned>(task ? uxTaskGetStackHighWaterMark(task) : 0), static_cast<unsigned>(dropped),
-          static_cast<unsigned>(reportsDropped.load()));
+  LOG_INF("MEM", "Window low: %u bytes, region-min %u, sampler max gap %u ms, stack unused %u, dropped %u/%u",
+          static_cast<unsigned>(low == UINT32_MAX ? 0 : low), static_cast<unsigned>(regionLow),
+          static_cast<unsigned>(windowGapMs.exchange(0)), static_cast<unsigned>(uxTaskGetStackHighWaterMark(task)),
+          static_cast<unsigned>(dropped), static_cast<unsigned>(reportsDropped.load()));
+  heap_caps_monitor_local_minimum_free_size_start();
 }
 
 }  // namespace memprobe
+
+// Internal allocations of 4 KB and up, whoever asks. In IRAM like the functions they stand in for.
+extern "C" {
+void* __real_heap_caps_malloc(size_t size, uint32_t caps);
+void* __real_heap_caps_calloc(size_t n, size_t size, uint32_t caps);
+void* __real_heap_caps_realloc(void* ptr, size_t size, uint32_t caps);
+void* __real_heap_caps_aligned_alloc(size_t alignment, size_t size, uint32_t caps);
+void* __real_heap_caps_aligned_calloc(size_t alignment, size_t n, size_t size, uint32_t caps);
+void* __real_heap_caps_malloc_default(size_t size);
+void* __real_heap_caps_realloc_default(void* ptr, size_t size);
+
+void* IRAM_ATTR __wrap_heap_caps_malloc(size_t size, uint32_t caps) {
+  void* ptr = __real_heap_caps_malloc(size, caps);
+  memprobe::recordFromWrap(ptr, size, caps);
+  return ptr;
+}
+void* IRAM_ATTR __wrap_heap_caps_calloc(size_t n, size_t size, uint32_t caps) {
+  void* ptr = __real_heap_caps_calloc(n, size, caps);
+  memprobe::recordFromWrap(ptr, n * size, caps);
+  return ptr;
+}
+void* IRAM_ATTR __wrap_heap_caps_realloc(void* old, size_t size, uint32_t caps) {
+  void* ptr = __real_heap_caps_realloc(old, size, caps);
+  memprobe::recordFromWrap(ptr, size, caps);
+  return ptr;
+}
+void* IRAM_ATTR __wrap_heap_caps_aligned_alloc(size_t alignment, size_t size, uint32_t caps) {
+  void* ptr = __real_heap_caps_aligned_alloc(alignment, size, caps);
+  memprobe::recordFromWrap(ptr, size, caps);
+  return ptr;
+}
+void* IRAM_ATTR __wrap_heap_caps_aligned_calloc(size_t alignment, size_t n, size_t size, uint32_t caps) {
+  void* ptr = __real_heap_caps_aligned_calloc(alignment, n, size, caps);
+  memprobe::recordFromWrap(ptr, n * size, caps);
+  return ptr;
+}
+// malloc, calloc, new and FreeRTOS objects come through these.
+void* IRAM_ATTR __wrap_heap_caps_malloc_default(size_t size) {
+  void* ptr = __real_heap_caps_malloc_default(size);
+  memprobe::recordFromWrap(ptr, size, MALLOC_CAP_DEFAULT);
+  return ptr;
+}
+void* IRAM_ATTR __wrap_heap_caps_realloc_default(void* old, size_t size) {
+  void* ptr = __real_heap_caps_realloc_default(old, size);
+  memprobe::recordFromWrap(ptr, size, MALLOC_CAP_DEFAULT);
+  return ptr;
+}
+}
 
 // The handshake lives in the SDK; the linker routes it through here (see env x4pro-memprobe).
 extern "C" {

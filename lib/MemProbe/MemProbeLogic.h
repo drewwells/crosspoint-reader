@@ -21,11 +21,27 @@ constexpr size_t classOf(const uint32_t size) {
 constexpr size_t SIZE_SLOTS = 64;
 constexpr size_t PROBE_LIMIT = 8;
 constexpr size_t TOP_SIZES = 6;
-constexpr size_t LARGEST_BLOCKS = 5;
+// Enough that the few printed can be told apart from what a calm census already had.
+constexpr size_t LARGEST_BLOCKS = 32;
+constexpr size_t REGIONS = 4;
 
 struct SizeCount {
   uint32_t size;
   uint32_t count;
+};
+
+struct Block {
+  uint32_t address;
+  uint32_t size;
+};
+
+// One heap region (ESP-IDF keeps internal memory in several).
+struct Region {
+  uint32_t start;  // 0 = unused slot
+  uint32_t usedBlocks;
+  uint32_t usedBytes;
+  uint32_t freeBytes;
+  uint32_t largestFree;
 };
 
 struct Census {
@@ -36,10 +52,11 @@ struct Census {
   uint32_t freeBlocks;
   uint32_t freeBytes;
   uint32_t largestFree;
-  uint32_t largestUsed[LARGEST_BLOCKS];  // descending
-  SizeCount top[TOP_SIZES];              // exact sizes holding the most bytes, filled by finishCensus()
-  uint32_t uncounted;                    // used blocks that found no slot in the size table
-  bool truncated;                        // the walk hit its block limit
+  Block largest[LARGEST_BLOCKS];  // used blocks, biggest first
+  Region regions[REGIONS];
+  SizeCount top[TOP_SIZES];  // exact sizes holding the most bytes, filled by finishCensus()
+  uint32_t uncounted;        // used blocks that found no slot in the size table
+  bool truncated;            // the walk hit its block limit
 };
 
 // Working table for exact sizes. Kept apart from Census so finished censuses stay small.
@@ -47,24 +64,41 @@ struct SizeTable {
   SizeCount slot[SIZE_SLOTS];
 };
 
-inline void addBlock(Census& census, SizeTable& table, const uint32_t size, const bool used) {
+inline Region* regionFor(Census& census, const uint32_t start) {
+  for (Region& r : census.regions) {
+    if (r.start == 0) r.start = start;
+    if (r.start == start) return &r;
+  }
+  return nullptr;  // more regions than slots: counted in the totals only
+}
+
+inline void addBlock(Census& census, SizeTable& table, const uint32_t regionStart, const uint32_t address,
+                     const uint32_t size, const bool used) {
+  Region* region = regionFor(census, regionStart);
   if (!used) {
     census.freeBlocks++;
     census.freeBytes += size;
     if (size > census.largestFree) census.largestFree = size;
+    if (region) {
+      region->freeBytes += size;
+      if (size > region->largestFree) region->largestFree = size;
+    }
     return;
   }
   census.usedBlocks++;
   census.usedBytes += size;
+  if (region) {
+    region->usedBlocks++;
+    region->usedBytes += size;
+  }
   const size_t cls = classOf(size);
   census.classCount[cls]++;
   census.classBytes[cls] += size;
 
-  for (size_t i = 0; i < LARGEST_BLOCKS; i++) {
-    if (size <= census.largestUsed[i]) continue;
-    for (size_t j = LARGEST_BLOCKS - 1; j > i; j--) census.largestUsed[j] = census.largestUsed[j - 1];
-    census.largestUsed[i] = size;
-    break;
+  if (size > census.largest[LARGEST_BLOCKS - 1].size) {
+    size_t i = LARGEST_BLOCKS - 1;
+    for (; i > 0 && size > census.largest[i - 1].size; i--) census.largest[i] = census.largest[i - 1];
+    census.largest[i] = {address, size};
   }
 
   const size_t home = (size >> 2) % SIZE_SLOTS;
@@ -77,6 +111,17 @@ inline void addBlock(Census& census, SizeTable& table, const uint32_t size, cons
     }
   }
   census.uncounted++;
+}
+
+enum class Seen : uint8_t { InBaseline, New, Unknown };
+
+// Unknown: too small to have made the baseline's list, so it may have been there.
+inline Seen seenIn(const Census& baseline, const Block& block) {
+  for (const Block& b : baseline.largest) {
+    if (b.address == block.address && b.size == block.size) return Seen::InBaseline;
+  }
+  const Block& smallest = baseline.largest[LARGEST_BLOCKS - 1];
+  return smallest.size != 0 && block.size <= smallest.size ? Seen::Unknown : Seen::New;
 }
 
 // Picks the sizes that hold the most bytes. Consumes the table.

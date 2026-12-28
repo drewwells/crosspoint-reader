@@ -68,8 +68,35 @@ Verdict decide(const Entry& entry, const Remote* remote, const Tolerance& tolera
   return reader ? Verdict::Send : Verdict::Nothing;
 }
 
+bool replaced(Entry& entry, const std::string& content) {
+  if (content.empty() || entry.content == content) return false;
+  if (entry.content.empty()) {
+    entry.content = content;
+    return false;
+  }
+  Entry next;
+  next.path = entry.path;
+  next.account = entry.account;
+  next.content = content;
+  next.used = entry.used;
+  next.syncs = entry.syncs + 1;
+  next.document = entry.document;
+  next.synced = entry.synced;
+  next.remote = entry.remote;
+  // An offset into the earlier book says nothing about this one.
+  next.remote.hasOffset = false;
+  next.remoteXPath = entry.remoteXPath;
+  next.sentXPath = entry.sentXPath;
+  next.sent = entry.sent;
+  next.sent.hasOffset = false;
+  entry = std::move(next);
+  return true;
+}
+
 bool openedBlank(Entry& entry) {
-  if (entry.hasPlace && (entry.moved || !entry.synced || !samePage(entry.current, entry.local))) return true;
+  // It never held a place: there is nothing to forget.
+  if (!entry.hasPlace) return false;
+  if (entry.moved || !entry.synced || !samePage(entry.current, entry.local)) return true;
   entry.hasPlace = false;
   entry.synced = false;
   entry.moved = false;
@@ -333,7 +360,7 @@ bool PromptGate::poll(const uint32_t nowMs, const bool visible, const bool quiet
 
 // File: magic, entry count, entries, FNV-1a of everything before it. Little endian.
 namespace {
-constexpr char MAGIC[4] = {'P', 'S', 'Y', '2'};
+constexpr char MAGIC[4] = {'P', 'S', 'Y', '3'};
 
 uint32_t checksum(const char* data, const size_t size) {
   uint32_t hash = 2166136261u;
@@ -404,6 +431,7 @@ std::string Store::encode() const {
     putText(out, e.path, MAX_PATH);
     putText(out, e.account, MAX_TEXT);
     putText(out, e.document, MAX_TEXT);
+    putText(out, e.content, MAX_TEXT);
     putText(out, e.remoteXPath, MAX_TEXT);
     put(out, (e.synced ? 1 : 0) | (e.hasPlace ? 2 : 0) | (e.moved ? 4 : 0) | (e.held ? 8 : 0), 1);
     putPlace(out, e.local);
@@ -435,6 +463,7 @@ bool Store::decode(const std::string& data) {
     e.path = in.text(MAX_PATH);
     e.account = in.text(MAX_TEXT);
     e.document = in.text(MAX_TEXT);
+    e.content = in.text(MAX_TEXT);
     e.remoteXPath = in.text(MAX_TEXT);
     const uint32_t flags = in.get(1);
     e.synced = (flags & 1) != 0;

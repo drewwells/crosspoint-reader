@@ -43,6 +43,7 @@ struct Entry {
   std::string path;
   std::string account;
   std::string document;
+  std::string content;  // the file's contents, however the server names the document
 
   bool synced = false;  // the record is valid
   Place local;          // the reader's place at the last sync
@@ -78,6 +79,10 @@ enum class Verdict : uint8_t {
 // `remote` is null when the server has no place for the book.
 Verdict decide(const Entry& entry, const Remote* remote, const Tolerance& tolerance);
 
+// `content` identifies the file now at the path; empty: not known. True: it is a different book
+// from the record's, which is dropped. What the server held for the earlier one stays known, so
+// that a server keeping places by file name does not move this one there.
+bool replaced(Entry& entry, const std::string& content);
 // The book was opened with no saved place (cache cleared, file replaced or unreadable).
 // True: the record holds a place the server never got, and the reader should go back to it.
 // False: the record is reset, so the server's place is followed.
@@ -206,7 +211,8 @@ class PromptGate {
 };
 
 struct OpenBook {
-  std::string path;    // empty without one
+  std::string path;  // empty without one
+  std::string content;
   bool shown = false;  // a page has been shown, so its place is known
   bool fetchDue = false;
   bool offering = false;  // the user has not answered yet

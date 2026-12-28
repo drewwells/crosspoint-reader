@@ -26,7 +26,7 @@ void tick(bool bluetoothFirst);
 // Switched on, with a sync account.
 bool active();
 
-// The open book. None of these touch the card or wait for the network.
+// The open book. Only bookOpened reads the card; none of these wait for the network.
 // True: the book has no saved place, but `unsent` never reached the server: go back there.
 bool bookOpened(const std::string& path, bool hasSavedPlace, placesync::Place& unsent);
 void pageShown(const std::string& path, const placesync::Place& place, uint16_t page, uint16_t pages, bool userMoved,

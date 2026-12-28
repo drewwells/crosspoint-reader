@@ -788,3 +788,21 @@ TEST(PlaceSync, TheShownPageIsJudgedOnceItsEndIsKnown) {
   page.hasOffset = false;  // the page itself is not laid out yet
   EXPECT_EQ(checkShownPage(further, page, true), PageCheck::Wait);
 }
+
+TEST(PlaceSync, AnotherBookAtThePathIgnoresTheEarlierOnesLostUpload) {
+  Server server;
+  Device device(server);
+  replaced(device.entry(), "first");
+  settle(device, 5000);
+  server.loseAnswer = true;
+  device.turnTo(9000);
+  device.pause();
+  device.run();
+  device.close();
+  EXPECT_TRUE(replaced(device.entry(), "second"));
+  device.open(0, false);
+  EXPECT_EQ(device.run(), Outcome::Kind::Unchanged);
+  EXPECT_FALSE(device.book.offering);
+  device.restart();
+  EXPECT_FALSE(replaced(device.entry(), "second"));
+}

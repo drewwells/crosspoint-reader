@@ -8,6 +8,7 @@
 #include <Epub.h>
 #include <HalStorage.h>
 #include <KOReaderCredentialStore.h>
+#include <KOReaderDocumentId.h>
 #include <KOReaderSyncClient.h>
 #include <Logging.h>
 #include <ProgressMapper.h>
@@ -134,6 +135,17 @@ class DeviceIo final : public placesync::Io {
     std::lock_guard<std::mutex> card(cardMutex);
     if (cancelled()) return placesync::Reply::Cancelled;
     if (!Storage.exists(entry.path.c_str())) return placesync::Reply::Unreadable;
+    // A closed book may have been replaced since its place was noted.
+    const std::string content = KOReaderDocumentId::calculate(entry.path);
+    if (content.empty()) return placesync::Reply::Unreadable;
+    {
+      std::lock_guard<std::mutex> state(stateMutex);
+      placesync::Entry* live = store.find(job.path);
+      if (live && placesync::replaced(*live, content)) {
+        dirty = dirtyUrgent = true;
+        return placesync::Reply::Cancelled;
+      }
+    }
     epub = std::make_shared<Epub>(entry.path, "/.crosspoint");
     // As the manual sync does: metadata only, and no cache rebuild when it is missing.
     if (!epub->load(false, true)) return placesync::Reply::Unreadable;
@@ -349,7 +361,12 @@ void tick(const bool bluetoothFirst) {
     std::lock_guard<std::mutex> lock(stateMutex);
     const placesync::Entry* open = openBook.path.empty() ? nullptr : store.find(openBook.path);
     // Switched on, or another account, while the book was already open.
-    if (enabled && !openBook.path.empty() && (!open || open->account != account) && store.use(openBook.path, account)) {
+    placesync::Entry* added = nullptr;
+    if (enabled && !openBook.path.empty() && (!open || open->account != account)) {
+      added = store.use(openBook.path, account);
+    }
+    if (added) {
+      placesync::replaced(*added, openBook.content);  // a new record only takes note of it
       openBook.fetchDue = true;
       openBook.shown = false;  // wait for the page to report its place
     }
@@ -385,9 +402,12 @@ void tick(const bool bluetoothFirst) {
 
 bool bookOpened(const std::string& path, const bool hasSavedPlace, placesync::Place& unsent) {
   refreshAccount();
+  // Reads a few blocks of the file, before the lock.
+  const std::string content = KOREADER_STORE.hasCredentials() ? KOReaderDocumentId::calculate(path) : std::string();
   std::lock_guard<std::mutex> lock(stateMutex);
   openBook = {};
   openBook.path = path;
+  openBook.content = content;
   openBook.fetchDue = true;
   offerReady = false;
   if (account.empty()) return false;
@@ -395,6 +415,10 @@ bool bookOpened(const std::string& path, const bool hasSavedPlace, placesync::Pl
   placesync::Entry* entry = store.use(path, account);
   if (!entry) return false;
   entry->held = false;
+  if (placesync::replaced(*entry, content)) {
+    dirty = dirtyUrgent = true;
+    return false;
+  }
   if (hasSavedPlace) return false;
   if (placesync::openedBlank(*entry)) {
     unsent = entry->current;
@@ -476,6 +500,7 @@ void recordSynced(const std::string& path, const std::string& document, const pl
     if (account.empty()) return;
     placesync::Entry* entry = store.use(path, account);
     if (!entry) return;
+    if (openBook.path == path) placesync::replaced(*entry, openBook.content);
     entry->document = document;
     placesync::recordSync(*entry, local, remote);
     entry->current = local;

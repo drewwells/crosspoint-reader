@@ -32,9 +32,21 @@ void BleSettingsActivity::onEnter() {
   UiListActivity::onEnter();
   radioVisit = activityManager.visit();
   // A saved opt-in brings the radio up here, so scanning and pairing work at once.
-  if (SETTINGS.ble.enabled) bleturner::switchOn();
+  if (SETTINGS.ble.enabled) requestRadio();
   refresh();
   requestUpdate();
+}
+
+void BleSettingsActivity::requestRadio() {
+  wifiOff.take();
+  radioPending = true;
+  startRadioWhenFree();
+}
+
+void BleSettingsActivity::startRadioWhenFree() {
+  if (!radioPending || !wifiservice::radioIsOff()) return;
+  radioPending = false;
+  bleturner::switchOn();
 }
 
 void BleSettingsActivity::loop() {
@@ -42,7 +54,14 @@ void BleSettingsActivity::loop() {
   const uint32_t currentVisit = activityManager.visit();
   if (radioVisit != currentVisit) {
     radioVisit = currentVisit;
-    if (SETTINGS.ble.enabled) bleturner::switchOn();
+    if (SETTINGS.ble.enabled) requestRadio();
+  }
+  if (radioPending) {
+    startRadioWhenFree();
+    if (!radioPending) {
+      refresh();
+      requestUpdate();
+    }
   }
   // Holding Confirm on an action clears it (touch: a long press on the row, onRowLongPress).
   if (view == View::Mapping && mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, CLEAR_HOLD_MS)) {
@@ -108,7 +127,7 @@ void BleSettingsActivity::onBackButton() {
 uint32_t BleSettingsActivity::signature() const {
   const auto st = bleturner::status();
   return (st.running ? 1u : 0u) | (st.scanning ? 2u : 0u) | (st.connected ? 4u : 0u) | (st.connecting ? 8u : 0u) |
-         (st.stopping ? 16u : 0u) | (SETTINGS.ble.enabled ? 32u : 0u) |
+         (st.stopping ? 16u : 0u) | (SETTINGS.ble.enabled ? 32u : 0u) | (radioPending ? 64u : 0u) |
          static_cast<uint32_t>(bleturner::bondCount()) << 8 | static_cast<uint32_t>(bleturner::foundCount()) << 16;
 }
 
@@ -121,6 +140,8 @@ void BleSettingsActivity::refresh() {
     status = tr(STR_STATE_OFF);
   } else if (bleturner::takeConnectFailure(failure, sizeof(failure))) {
     status = failure;
+  } else if (radioPending) {
+    status = tr(STR_LOADING_POPUP);
   } else if (!st.running) {
     status = tr(STR_BT_START_FAILED);
   } else if (st.connected) {
@@ -215,10 +236,13 @@ void BleSettingsActivity::activateIndex(const int index) {
       switch (static_cast<MenuAction>(code)) {
         case MenuAction::Enable:
           SETTINGS.ble.enabled = SETTINGS.ble.enabled ? 0 : 1;
-          if (SETTINGS.ble.enabled)
-            bleturner::switchOn();
-          else
+          if (SETTINGS.ble.enabled) {
+            requestRadio();
+          } else {
+            radioPending = false;
+            wifiOff.give();
             bleturner::switchOff();
+          }
           SETTINGS.saveToFile();
           break;
         case MenuAction::Scan:

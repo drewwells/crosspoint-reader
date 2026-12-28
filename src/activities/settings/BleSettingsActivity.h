@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "activities/UiListActivity.h"
+#include "network/WifiService.h"
 
 class MappedInputManager;
 
@@ -28,6 +29,11 @@ class BleSettingsActivity final : public UiListActivity {
 
   enum class View { Menu, Scan, Paired, Mapping };
   View view = View::Menu;
+  // Bluetooth starts only once Wi-Fi is off, which can take a few passes of loop().
+  wifiservice::Yield wifiOff;
+  bool radioPending = false;
+  void requestRadio();
+  void startRadioWhenFree();
   void onBackButton() override;
   void showView(View target);
   uint32_t signature() const;

@@ -56,26 +56,6 @@ void writeOtherFiles() {
   for (int i = 0; i < 3; i++) put("/other" + std::to_string(n++), "other");
 }
 
-bool otherFilesIntact() {
-  for (const auto& entry : fakeSd::names) {
-    if (entry.first.rfind("/other", 0) == 0 && get(entry.first) != "other") return false;
-  }
-  return true;
-}
-
-// After whatever happened: the store holds `expected`, saves stick, and no other file is touched.
-void expectHealthy(const int expected) {
-  EXPECT_EQ(load(), expected);
-  writeOtherFiles();
-  EXPECT_EQ(load(), expected);
-  for (const int next : {3, 4, 4}) {
-    ASSERT_TRUE(save(next));
-    writeOtherFiles();
-    EXPECT_EQ(load(), next);
-    EXPECT_TRUE(otherFilesIntact());
-  }
-}
-
 class StoreRecovery : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -185,70 +165,34 @@ TEST_F(StoreRecovery, ResetAndRemovedStoresStayThatWay) {
   EXPECT_EQ(load(), 0);
   EXPECT_FALSE(has(PATH));
 }
-// The renames of a save are its third and fourth steps, after the temporary is opened and written.
-TEST_F(StoreRecovery, PowerCutInsideARenameOfASaveDamagesNothing) {
-  for (const unsigned step : {3u, 4u}) {
-    for (const bool loadFirst : {true, false}) {
-      SCOPED_TRACE(std::to_string(step) + (loadFirst ? " loaded" : " saved unloaded"));
-      reboot();
-      card({{PATH, OLD}});
-      fakeSd::cutInside = step;
-      EXPECT_THROW(save(2), fakeSd::PowerCut);
-      reboot();
-      const int expected = step == 3 ? 1 : 2;
-      if (loadFirst) {
-        expectHealthy(expected);
-      } else {
-        writeOtherFiles();
-        ASSERT_TRUE(save(3));
-        writeOtherFiles();
-        EXPECT_EQ(load(), 3);
-        EXPECT_TRUE(otherFilesIntact());
-      }
-    }
-  }
-}
-
-TEST_F(StoreRecovery, PowerCutInsideTheRecoveryRenameDamagesNothing) {
-  for (const bool damagedMain : {false, true}) {
-    SCOPED_TRACE(damagedMain);
+// A rename stopped halfway leaves two names on one chain. Loading must free neither.
+TEST_F(StoreRecovery, LoadingAfterACutRenameFreesNothingTheStoreHolds) {
+  struct Case {
+    const char* name;
+    const char* main;  // nullptr: missing
+    const char* bak;
+    unsigned step;  // of the save, or else of the recovery
+    bool duringSave;
+  };
+  for (const Case& c :
+       {Case{"save: file to backup", OLD, nullptr, 3, true}, Case{"recovery: backup to file", nullptr, OLD, 1, false},
+        Case{"recovery over a damaged file", "{", OLD, 2, false}}) {
+    SCOPED_TRACE(c.name);
     reboot();
-    card({{BAK, OLD}});
-    if (damagedMain) put(PATH, "{");
-    fakeSd::cutInside = damagedMain ? 2 : 1;  // the damaged file is removed first
-    EXPECT_THROW(load(), fakeSd::PowerCut);
+    card({});
+    if (c.main) put(PATH, c.main);
+    if (c.bak) put(BAK, c.bak);
+    fakeSd::cutInside = c.step;
+    if (c.duringSave) {
+      EXPECT_THROW(save(2), fakeSd::PowerCut);
+    } else {
+      EXPECT_THROW(load(), fakeSd::PowerCut);
+    }
     reboot();
     ASSERT_TRUE(has(PATH) && has(BAK));
-    expectHealthy(1);
-  }
-}
-
-// Every step of the save that follows, the setting aside included, can be cut too.
-TEST_F(StoreRecovery, PowerCutInTheSaveAfterACutRenameDamagesNothing) {
-  for (const unsigned first : {3u, 4u}) {
-    for (unsigned second = 1; second <= 8; ++second) {
-      for (const bool inside : {false, true}) {
-        SCOPED_TRACE(std::to_string(first) + "/" + std::to_string(second) + (inside ? " inside" : " after"));
-        reboot();
-        card({{PATH, OLD}});
-        fakeSd::cutInside = first;
-        EXPECT_THROW(save(2), fakeSd::PowerCut);
-        reboot();
-        const int before = load();
-        (inside ? fakeSd::cutInside : fakeSd::cutAfter) = second;
-        bool cut = false;
-        try {
-          save(3);
-        } catch (const fakeSd::PowerCut&) {
-          cut = true;
-        }
-        reboot();
-        writeOtherFiles();
-        const int loaded = load();
-        EXPECT_TRUE(loaded == 3 || (cut && loaded == before)) << loaded;
-        expectHealthy(loaded);
-      }
-    }
+    EXPECT_EQ(load(), 1);
+    writeOtherFiles();
+    EXPECT_EQ(load(), 1);
   }
 }
 

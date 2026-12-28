@@ -160,11 +160,12 @@ TEST_F(AutoSyncSave, ATaskThatDoesNotStartIsNotRetriedEveryPass) {
 }
 
 TEST_F(AutoSyncSave, StopSavesAtOnceWithoutWaitingForTheRetry) {
-  // Last in the file: stop() is final.
+  // Last in the file: stop() is final. The card also refuses its first two tries.
   fakeCard::replaceFails = true;
   turnTo(20);
   run(SAVED_AFTER_MS);
   fakeCard::replaceFails = false;
+  fakeCard::replaceFailuresLeft = 2;
   autosync::stop();
   EXPECT_EQ(savedPage(), 20);
 }

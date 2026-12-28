@@ -47,6 +47,7 @@ constexpr uint32_t SAVE_DELAY_MS = 5000;
 // A failed save is tried again after this, doubling while the card keeps refusing.
 constexpr uint32_t SAVE_RETRY_MS = 5000;
 constexpr uint32_t SAVE_RETRY_MAX_MS = 5 * 60 * 1000;
+constexpr int STOP_SAVE_ATTEMPTS = 3;
 
 // cardMutex is held across every card access made here, never across the network.
 // stateMutex guards what follows it and is only held briefly. Order: cardMutex, stateMutex.
@@ -567,7 +568,8 @@ void stop() {
     std::lock_guard<std::mutex> card(cardMutex);
   }
   lease.drop();
-  save();
+  // Nothing retries after this. No wait between tries: sleep is not held up.
+  for (int attempt = 0; attempt < STOP_SAVE_ATTEMPTS; attempt++) save();
 }
 
 Suspend::Suspend() { suspended++; }

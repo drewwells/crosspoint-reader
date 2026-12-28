@@ -7,6 +7,7 @@
 namespace fakeCard {
 inline bool openFails = false, shortWrite = false, closeFails = false, replaceFails = false;
 inline unsigned attempts = 0;
+inline unsigned replaceFailuresLeft = 0;
 inline std::string written, saved;
 inline std::function<void()> duringWrite;
 }  // namespace fakeCard
@@ -33,6 +34,7 @@ class HalStorage {
   }
   bool replaceFile(const char*, const char*) {
     if (fakeCard::replaceFails) return false;
+    if (fakeCard::replaceFailuresLeft > 0) return fakeCard::replaceFailuresLeft-- == 0;
     fakeCard::saved = fakeCard::written;
     return true;
   }

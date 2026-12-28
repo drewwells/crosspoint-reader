@@ -121,6 +121,18 @@ TEST_F(AutoSyncSave, RetriesBackOffToFiveMinutesAndTurnsDoNotHurryThem) {
   EXPECT_EQ(savedPage(), 40);
 }
 
+TEST_F(AutoSyncSave, AnUrgentChangeDoesNotSitOutALongBackoff) {
+  fakeCard::replaceFails = true;
+  turnTo(5);
+  run(SAVED_AFTER_MS + 5000 + 10000 + 20000 + 40000 + 80000);
+  ASSERT_EQ(fakeCard::attempts, 6u);  // the next wait is 160 s
+  fakeCard::replaceFails = false;
+  autosync::bookClosed(BOOK);
+  run(5000);
+  EXPECT_EQ(fakeCard::attempts, 7u);
+  EXPECT_EQ(savedPage(), 5);
+}
+
 TEST_F(AutoSyncSave, AChangeMadeDuringAFailingOrWorkingWriteIsNotLost) {
   for (const bool fails : {true, false}) {
     SCOPED_TRACE(fails);

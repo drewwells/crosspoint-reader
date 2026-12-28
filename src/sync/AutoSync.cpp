@@ -123,7 +123,7 @@ void writeStore() {
   if (written) {
     saveRetryMs = 0;
   } else {
-    // How soon is the retry's business from here: tick() ignores urgency until a save works.
+    // Urgency is left to a later change: this one waits its turn.
     dirty = true;
     saveFailed();
   }
@@ -388,7 +388,8 @@ void tick(const bool bluetoothFirst) {
     if (enabled && !bluetoothFirst && suspended.load() == 0 && gate.allows(now, settings)) {
       due = placesync::nextDue(store, account, openBook, now);
     }
-    saveDue = dirty && (saveRetryMs != 0 ? now - saveFailedAt >= saveRetryMs
+    // An urgent change does not sit out a long wait, but it does not hurry past the first one.
+    saveDue = dirty && (saveRetryMs != 0 ? now - saveFailedAt >= (dirtyUrgent ? SAVE_RETRY_MS : saveRetryMs)
                                          : dirtyUrgent || now - openBook.movedAt >= SAVE_DELAY_MS);
   }
 

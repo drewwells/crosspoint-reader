@@ -128,6 +128,9 @@ class EpubReaderActivity final : public ReaderActivity {
   std::atomic<int> syncPromptPercent{-1};          // read by the render task; -1: no prompt
   std::atomic<bool> syncPromptShown{false};        // set once it is on screen
   Rect syncPromptRect{};                           // written before syncPromptShown
+  placesync::PromptGate syncGate;                  // loop task
+  uint32_t syncPromptVisit = 0;                    // loop task
+  bool inputQuiet() const;
   void noteUserMove();
   void reportShownPage(int page, int pageCount, bool hasOffset, uint32_t offset, int spine, float spineFraction);
   // Takes the server's place or answers the prompt. True: the input of this pass is used up.
@@ -199,7 +202,8 @@ class EpubReaderActivity final : public ReaderActivity {
   void showBuildPopup(GfxRenderer& renderer, int& pagesUntilFullRefresh);
   bool applyDeferredReposition();
   void clearDeferredReposition();
-  bool pageTurnLocked(bool isForward);  // Caller holds RenderLock.
+  // Caller holds RenderLock. `byPerson` false: an automatic turn, which sync does not count.
+  bool pageTurnLocked(bool isForward, bool byPerson = true);
   void rememberCurrentContentOffset();
   bool saveProgress(int spineIndex, int currentPage, int pageCount);
   void jumpToPercent(int percent);

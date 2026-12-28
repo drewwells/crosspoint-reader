@@ -646,6 +646,7 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
     const uint16_t startPage = static_cast<uint16_t>(pageNumber + clipping.startPageOffset);
     const uint16_t endPage = static_cast<uint16_t>(pageNumber + clipping.endPageOffset);
     if (section && currentSpineIndex == spineIndex && endPage < section->pageCount) {
+      if (section->currentPage != endPage) noteUserMove();
       section->currentPage = endPage;
       currentPageVisibleOffset = section->getVisibleTextOffsetForPage(endPage);
     }
@@ -774,6 +775,7 @@ void EpubReaderActivity::openClippings() {
   startActivityForResult(std::move(list), [this](const ActivityResult& result) {
     if (!result.isCancelled) {
       if (const auto* progress = std::get_if<ProgressChangeResult>(&result.data)) {
+        noteUserMove();
         applyProgressChange(*progress);
         return;
       }
@@ -938,8 +940,14 @@ void EpubReaderActivity::loop() {
       return;
     }
 
+    // Waits while the sync prompt is open, then starts a fresh interval.
+    if (syncOffer) lastPageTurnTime = millis();
     if ((millis() - lastPageTurnTime) >= pageTurnDuration) {
-      const bool succeeded = pageTurn(true);
+      bool succeeded;
+      {
+        RenderLock lock;
+        succeeded = pageTurnLocked(true, /*byPerson=*/false);
+      }
       notePageTurn(true, succeeded);
       requestUpdate();
       return;
@@ -1293,8 +1301,8 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
     } else {
       const auto& sync = std::get<ProgressChangeResult>(result.data);
 
-      applyProgressChange(sync);
       noteUserMove();
+      applyProgressChange(sync);
     }
   };
 
@@ -1332,6 +1340,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
             pendingAnchor = chapterResult.anchor;
             nextPageNumber = 0;
             section.reset();
+            noteUserMove();
             requestUpdate();
           });
       break;
@@ -1588,12 +1597,12 @@ bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
   return pageTurnLocked(isForwardTurn);
 }
 
-bool EpubReaderActivity::pageTurnLocked(bool isForwardTurn) {
+bool EpubReaderActivity::pageTurnLocked(bool isForwardTurn, const bool byPerson) {
   if (!section) return false;
   // A "Bluetooth failed" note has been read: the page this turn paints shows the title again.
   bleturner::acknowledgeLinkNote();
   clearDeferredReposition();
-  noteUserMove();
+  if (byPerson) noteUserMove();
   if (isForwardTurn) {
     if (section->currentPage < section->pageCount - 1 || section->isBuilding()) {
       section->currentPage++;
@@ -1747,6 +1756,7 @@ bool EpubReaderActivity::isAtEndOfBook() const { return epub && currentSpineInde
 
 void EpubReaderActivity::onReturnFromEndOfBook() {
   if (epub && epub->getSpineItemsCount() > 0) {
+    noteUserMove();
     currentSpineIndex = epub->getSpineItemsCount() - 1;
     nextPageNumber = 0;
     pendingPageJump = std::numeric_limits<uint16_t>::max();
@@ -2188,8 +2198,8 @@ void EpubReaderActivity::onEndOfBookRendered() {
 void EpubReaderActivity::noteUserMove() {
   userMovedSinceOpen = true;
   userMovedUnreported = true;
-  // Reading on past the prompt is an answer too.
-  if (syncOffer && syncPromptShown) closeSyncOffer(false);
+  // Reading on past the prompt is an answer too, once it has been on screen to be read past.
+  if (syncOffer && syncGate.armed()) closeSyncOffer(false);
 }
 
 void EpubReaderActivity::reportShownPage(const int page, const int pageCount, const bool hasOffset,
@@ -2202,6 +2212,13 @@ void EpubReaderActivity::reportShownPage(const int page, const int pageCount, co
   place.hasOffset = hasOffset;
   place.offset = offset;
   place.pct = std::clamp(epub->calculateProgress(spine, spineFraction), 0.0f, 1.0f);
+  if (hasOffset && section) {
+    if (page + 1 < section->pageCount) {
+      place.end = section->getVisibleTextOffsetForPage(static_cast<uint16_t>(page + 1)).value_or(0);
+    } else if (!section->isBuilding() && !section->isPartial()) {
+      place.end = UINT32_MAX;  // the chapter's last page
+    }
+  }
   autosync::pageShown(bookPath, place, static_cast<uint16_t>(page), static_cast<uint16_t>(std::max(1, pageCount)),
                       moved, openedWithProgress);
 }
@@ -2211,9 +2228,22 @@ bool EpubReaderActivity::handleSyncPlace() {
   if (autosync::takeServerPlace(bookPath, incoming)) {
     syncPromptShown = false;
     syncPromptPercent = -1;
+    syncGate.reset();
     syncOffer = std::move(incoming);
   }
-  if (!syncOffer || overlay != Overlay::None) return false;
+  if (!syncOffer) return false;
+  if (overlay != Overlay::None) {
+    syncGate.reset();
+    syncPromptShown = false;
+    return false;
+  }
+  // Another screen was in front: the prompt has to be painted again before it can be answered.
+  if (syncPromptVisit != activityManager.visit()) {
+    syncPromptVisit = activityManager.visit();
+    syncGate.reset();
+    syncPromptShown = false;
+    if (syncPromptPercent >= 0) requestUpdate();
+  }
 
   if (syncPromptPercent < 0) {
     // Decide how to present it once nothing is drawing.
@@ -2227,7 +2257,7 @@ bool EpubReaderActivity::handleSyncPlace() {
     return false;
   }
 
-  if (!syncPromptShown) return false;
+  if (!syncGate.poll(millis(), syncPromptShown, inputQuiet())) return false;
   if (mappedInput.wasReleased(MappedInputManager::Button::Back) &&
       mappedInput.getHeldTime() < ReaderUtils::GO_BACK_OR_HOME_MS) {
     closeSyncOffer(false);
@@ -2239,10 +2269,29 @@ bool EpubReaderActivity::handleSyncPlace() {
                       x < syncPromptRect.x + syncPromptRect.width && y >= syncPromptRect.y &&
                       y < syncPromptRect.y + syncPromptRect.height;
   if (tapped || mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    // The way back: the jump replaces the reader's place, here and on the server.
+    if (section && !currentPageBookmarked) {
+      addBookmark();
+      showBookmarkMessage = true;
+      bookmarkMessageTime = millis();
+    }
     closeSyncOffer(true);
     return true;
   }
   return false;
+}
+
+bool EpubReaderActivity::inputQuiet() const {
+  using Button = MappedInputManager::Button;
+  for (const Button button : {Button::Back, Button::Confirm, Button::Left, Button::Right, Button::Up, Button::Down,
+                              Button::Power, Button::PageBack, Button::PageForward}) {
+    if (mappedInput.isPressed(button) || mappedInput.wasPressed(button) || mappedInput.wasReleased(button))
+      return false;
+  }
+  int x = 0;
+  int y = 0;
+  return pendingManualTurn == 0 && mappedInput.homeButtonAction() == HomeButtonAction::Ignore &&
+         !mappedInput.isScreenTouchHeld(x, y) && !mappedInput.wasScreenTouchReleased();
 }
 
 void EpubReaderActivity::closeSyncOffer(const bool accept) {
@@ -2252,6 +2301,7 @@ void EpubReaderActivity::closeSyncOffer(const bool accept) {
   syncOffer.reset();
   syncPromptPercent = -1;
   syncPromptShown = false;
+  syncGate.reset();
   if (accept) {
     autosync::followed(answer);
     goToSyncPlace(answer.remote.place);

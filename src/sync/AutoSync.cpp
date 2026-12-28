@@ -35,6 +35,9 @@ constexpr size_t STORE_CAP = 64 * 1024;
 constexpr uint32_t TASK_STACK = 16384;
 constexpr uint32_t ACCOUNT_CHECK_MS = 500;
 constexpr uint32_t SAVE_DELAY_MS = 5000;
+// A failed save is tried again after this, doubling while the card keeps refusing.
+constexpr uint32_t SAVE_RETRY_MS = 5000;
+constexpr uint32_t SAVE_RETRY_MAX_MS = 5 * 60 * 1000;
 
 // cardMutex is held across every card access made here, never across the network.
 // stateMutex guards what follows it and is only held briefly. Order: cardMutex, stateMutex.
@@ -47,6 +50,8 @@ ServerPlace offer;
 bool offerReady = false;
 bool dirty = false;
 bool dirtyUrgent = false;
+uint32_t saveFailedAt = 0;
+uint32_t saveRetryMs = 0;  // 0: the last save did not fail
 std::string account;
 std::string settings;  // changes with anything that could fix a refused sign-in
 
@@ -76,12 +81,19 @@ void refreshAccount() {
   settings = std::move(key);
 }
 
+// stateMutex held.
+void saveFailed() {
+  saveFailedAt = millis();
+  saveRetryMs = saveRetryMs == 0 ? SAVE_RETRY_MS : std::min(saveRetryMs * 2, SAVE_RETRY_MAX_MS);
+}
+
 // cardMutex held.
 void writeStore() {
   std::string data;
   {
     std::lock_guard<std::mutex> lock(stateMutex);
     if (!dirty) return;
+    // Cleared before the write: a change made while it runs marks the records again.
     dirty = dirtyUrgent = false;
     data = store.encode();
   }
@@ -91,9 +103,21 @@ void writeStore() {
     HalFile file;
     written =
         Storage.openFileForWrite("PSY", STORE_TMP_PATH, file) && file.write(data.data(), data.size()) == data.size();
-    if (written) file.flush();
+    if (written) {
+      file.flush();
+      written = file.close();
+    }
   }
-  if (!written || !Storage.replaceFile(STORE_TMP_PATH, STORE_PATH)) LOG_ERR("PSY", "Could not save the sync records");
+  written = written && Storage.replaceFile(STORE_TMP_PATH, STORE_PATH);
+  if (!written) LOG_ERR("PSY", "Could not save the sync records");
+  std::lock_guard<std::mutex> lock(stateMutex);
+  if (written) {
+    saveRetryMs = 0;
+  } else {
+    // How soon is the retry's business from here: tick() ignores urgency until a save works.
+    dirty = true;
+    saveFailed();
+  }
 }
 
 void save() {
@@ -284,6 +308,8 @@ void start(std::unique_ptr<Job> job) {
     LOG_ERR("PSY", "Failed to start the sync task");
     std::lock_guard<std::mutex> lock(stateMutex);
     gate.failed(millis());
+    // A save that never ran waits like a failed one, not for the next pass.
+    if (dirty) saveFailed();
     return;
   }
   job.release();  // the task owns it now
@@ -330,7 +356,8 @@ void tick(const bool bluetoothFirst) {
     if (enabled && !bluetoothFirst && suspended.load() == 0 && gate.allows(now, settings)) {
       due = placesync::nextDue(store, account, openBook, now);
     }
-    saveDue = dirty && (dirtyUrgent || now - openBook.movedAt >= SAVE_DELAY_MS);
+    saveDue = dirty && (saveRetryMs != 0 ? now - saveFailedAt >= saveRetryMs
+                                         : dirtyUrgent || now - openBook.movedAt >= SAVE_DELAY_MS);
   }
 
   // Held from when there is something to sync until it is done; the service joins and retries.

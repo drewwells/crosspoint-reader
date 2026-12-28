@@ -1,0 +1,159 @@
+#include <Arduino.h>
+#include <HalStorage.h>
+#include <freertos/task.h>
+#include <gtest/gtest.h>
+
+#include <string>
+
+#include "network/WifiService.h"
+#include "sync/AutoSync.h"
+#include "sync/SyncEngine.h"
+#include "sync/SyncRequest.h"
+
+// What AutoSync.cpp links against; none of it is reached while the reader is offline.
+namespace wifiservice {
+State state() { return State::Off; }
+void Lease::hold(Reason) {}
+void Lease::drop() {}
+}  // namespace wifiservice
+namespace syncEngine {
+std::string documentId(const std::string&) { return {}; }
+KOReaderProgress localProgress(const std::string&, const std::string&, Epub*, const CrossPointPosition&,
+                               const SavedProgressPosition&) {
+  return {};
+}
+}  // namespace syncEngine
+std::string SyncRequest::account() { return "reader"; }
+
+namespace {
+constexpr char BOOK[] = "/book.epub";
+
+void turnTo(const uint16_t page) {
+  placesync::Place place;
+  place.offset = page * 100;
+  place.hasOffset = true;
+  autosync::pageShown(BOOK, place, page, 50, true, true);
+}
+
+uint16_t savedPage() {
+  placesync::Store store;
+  if (!store.decode(fakeCard::saved)) return 0;
+  const placesync::Entry* entry = store.find(BOOK);
+  return entry ? entry->page : 0;
+}
+
+// Longer than a turn waits to be saved.
+constexpr uint32_t SAVED_AFTER_MS = 5000;
+
+// Main-loop passes, 100 ms apart.
+void run(const uint32_t ms) {
+  for (uint32_t passed = 0; passed < ms; passed += 100) {
+    fakeMillis += 100;
+    autosync::tick(false);
+  }
+}
+
+class AutoSyncSave : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    fakeCard::openFails = fakeCard::shortWrite = fakeCard::closeFails = fakeCard::replaceFails = false;
+    fakeTaskFails = false;
+    fakeCard::duringWrite = nullptr;
+    fakeMillis += 3600000;
+    autosync::tick(false);  // saves whatever an earlier test left
+    placesync::Place unsent;
+    autosync::bookOpened(BOOK, true, unsent);
+    // The first turn since a sync saves at once; after this one, turns wait.
+    turnTo(1);
+    run(10000);
+    fakeCard::attempts = fakeTaskCreates = 0;
+    fakeCard::saved.clear();
+  }
+};
+
+TEST_F(AutoSyncSave, AFailedSaveIsTriedAgainUntilItWorks) {
+  for (bool* failure : {&fakeCard::openFails, &fakeCard::shortWrite, &fakeCard::closeFails, &fakeCard::replaceFails}) {
+    fakeCard::attempts = 0;
+    fakeCard::saved.clear();
+    *failure = true;
+    turnTo(7);
+    run(SAVED_AFTER_MS);
+    EXPECT_EQ(fakeCard::attempts, 1u);
+    EXPECT_EQ(savedPage(), 0);
+    *failure = false;
+    run(5000);
+    EXPECT_EQ(fakeCard::attempts, 2u);
+    EXPECT_EQ(savedPage(), 7);
+    run(60000);
+    EXPECT_EQ(fakeCard::attempts, 2u);
+    turnTo(8);
+    run(SAVED_AFTER_MS);
+    EXPECT_EQ(savedPage(), 8);
+  }
+}
+
+TEST_F(AutoSyncSave, RetriesBackOffToFiveMinutesAndTurnsDoNotHurryThem) {
+  fakeCard::replaceFails = true;
+  turnTo(3);
+  run(SAVED_AFTER_MS);
+  ASSERT_EQ(fakeCard::attempts, 1u);
+  unsigned attempts = 1;
+  uint16_t page = 3;
+  for (const uint32_t wait : {5000u, 10000u, 20000u, 40000u, 80000u, 160000u, 300000u, 300000u}) {
+    SCOPED_TRACE(wait);
+    run(wait - 1000);
+    turnTo(++page);
+    run(900);
+    EXPECT_EQ(fakeCard::attempts, attempts);
+    run(100);
+    EXPECT_EQ(fakeCard::attempts, ++attempts);
+  }
+  fakeCard::replaceFails = false;
+  run(300000);
+  EXPECT_EQ(fakeCard::attempts, attempts + 1);
+  EXPECT_EQ(savedPage(), page);
+  // The wait starts short again after a success.
+  fakeCard::replaceFails = true;
+  turnTo(40);
+  run(SAVED_AFTER_MS);
+  fakeCard::replaceFails = false;
+  run(5000);
+  EXPECT_EQ(savedPage(), 40);
+}
+
+TEST_F(AutoSyncSave, AChangeMadeDuringAFailingOrWorkingWriteIsNotLost) {
+  for (const bool fails : {true, false}) {
+    SCOPED_TRACE(fails);
+    fakeCard::replaceFails = fails;
+    fakeCard::duringWrite = [] {
+      fakeCard::duringWrite = nullptr;
+      turnTo(12);
+    };
+    turnTo(11);
+    run(SAVED_AFTER_MS);
+    fakeCard::replaceFails = false;
+    run(10000);
+    EXPECT_EQ(savedPage(), 12);
+  }
+}
+
+TEST_F(AutoSyncSave, ATaskThatDoesNotStartIsNotRetriedEveryPass) {
+  fakeTaskFails = true;
+  turnTo(9);
+  run(SAVED_AFTER_MS + 4000);
+  EXPECT_EQ(fakeTaskCreates, 1u);
+  fakeTaskFails = false;
+  run(2000);
+  EXPECT_EQ(savedPage(), 9);
+}
+
+TEST_F(AutoSyncSave, StopSavesAtOnceWithoutWaitingForTheRetry) {
+  // Last in the file: stop() is final.
+  fakeCard::replaceFails = true;
+  turnTo(20);
+  run(SAVED_AFTER_MS);
+  fakeCard::replaceFails = false;
+  autosync::stop();
+  EXPECT_EQ(savedPage(), 20);
+}
+}  // namespace

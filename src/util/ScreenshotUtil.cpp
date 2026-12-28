@@ -6,6 +6,7 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <MemProbe.h>
 #include <Memory.h>
 
 #include <cstring>
@@ -69,6 +70,7 @@ void ScreenshotUtil::buildFilename(const ScreenshotInfo& info, char* buf, size_t
 }
 
 void ScreenshotUtil::takeScreenshot(GfxRenderer& renderer) {
+  MEMPROBE(const memprobe::Scope probe(memprobe::Step::Shot);)
   const uint8_t* fb = renderer.getFrameBuffer();
   if (!fb) {
     LOG_ERR("SCR", "Framebuffer not available");

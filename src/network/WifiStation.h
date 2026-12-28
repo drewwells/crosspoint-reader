@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <Logging.h>
+#include <MemProbe.h>
 #include <WiFi.h>
 #include <esp_mac.h>
 
@@ -12,6 +13,7 @@ namespace wifistation {
 // Starts joining a network. The one preparation the network screen and the Wi-Fi service share.
 inline void join(const std::string& ssid, const std::string& password) {
   WiFi.persistent(false);  // Credentials are managed by WifiCredentialStore; suppress SDK NVS auto-connect
+  MEMPROBE(memprobe::set(memprobe::Step::Join);)
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(true, true);  // Abort any in-progress SDK auto-connect and clear NVS-saved SSID
   delay(100);

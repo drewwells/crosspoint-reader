@@ -14,6 +14,7 @@
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <MemProbe.h>
 #include <Memory.h>
 #include <TrustedTime.h>
 #include <WiFi.h>
@@ -242,6 +243,7 @@ ClipSelectionActivity::Selection lookupReturnSelectionFor(const ClippingResult& 
 }  // namespace
 
 EpubReaderActivity::~EpubReaderActivity() {
+  MEMPROBE(memprobe::clear(memprobe::Step::Jump);)
   ImageBlock::setExtractor(nullptr, nullptr);
   // ActivityManager destroys activities with its RenderLock already held;
   // taking another here self-deadlocks (renderingMutex is non-recursive).
@@ -1220,6 +1222,7 @@ void EpubReaderActivity::jumpToPercent(int percent) {
 
   const int spineCount = epub->getSpineItemsCount();
   if (spineCount == 0) return;
+  MEMPROBE(memprobe::set(memprobe::Step::Jump);)
 
   int targetSpineIndex = spineCount - 1;
   size_t prevCumulative = 0;
@@ -1249,6 +1252,7 @@ void EpubReaderActivity::jumpToPercent(int percent) {
 }
 
 void EpubReaderActivity::applyProgressChange(const ProgressChangeResult& sync) {
+  MEMPROBE(memprobe::set(memprobe::Step::Jump);)
   if (sync.hasVisibleTextOffset && sync.spineIndex >= 0 && sync.spineIndex < epub->getSpineItemsCount()) {
     RenderLock lock;
     clearDeferredReposition();
@@ -2369,6 +2373,7 @@ void EpubReaderActivity::closeSyncOffer(const bool accept) {
 void EpubReaderActivity::goToSyncPlace(const placesync::Place& place) {
   const int spine = place.spine;
   if (!epub || spine >= epub->getSpineItemsCount()) return;
+  MEMPROBE(memprobe::set(memprobe::Step::Jump);)
   ownPlace = true;
   if (place.hasOffset) {
     ProgressChangeResult change{};
@@ -2760,6 +2765,7 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
               tBwRender - tPrewarm, tDisplay - tBwRender, tEnd - t0);
     }
   }
+  MEMPROBE(memprobe::clear(memprobe::Step::Jump);)
 }
 
 int EpubReaderActivity::clippingAtPoint(const Page& page, const int x, const int y) const {

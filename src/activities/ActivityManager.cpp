@@ -6,6 +6,7 @@
 #include <FsHelpers.h>
 #include <HalDisplay.h>
 #include <HalPowerManager.h>
+#include <MemProbe.h>
 #include <Memory.h>
 #include <VectorFontSupport.h>
 
@@ -90,6 +91,7 @@ void ActivityManager::renderTaskLoop() {
       // The sleep screen forces normal polarity itself (SleepActivity).
       display.setInverted(SETTINGS.screenInverted != 0);
       const uint32_t renderingVisit = screenVisit;
+      MEMPROBE(const memprobe::Scope probe(memprobe::Step::Render);)
       currentActivity->render(std::move(lock));
       paintedVisit.store(renderingVisit, std::memory_order_release);
     }

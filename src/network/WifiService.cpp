@@ -6,6 +6,7 @@
 #include <HalMemory.h>
 #include <HalPowerManager.h>
 #include <Logging.h>
+#include <MemProbe.h>
 #include <TrustedTime.h>
 #include <WiFi.h>
 #include <WifiPolicy.h>
@@ -76,6 +77,7 @@ void execute(const wifipolicy::Action& action) {
     case wifipolicy::Op::Scan:
       WiFi.mode(WIFI_STA);
       WiFi.scanDelete();
+      MEMPROBE(memprobe::set(memprobe::Step::Scan);)
       WiFi.scanNetworks(true);
       return;
     case wifipolicy::Op::Join:

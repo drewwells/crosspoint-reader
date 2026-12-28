@@ -10,6 +10,7 @@
 #include <esp_debug_helpers.h>
 #include <esp_heap_caps.h>
 #include <esp_memory_utils.h>
+#include <esp_private/cache_utils.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -347,7 +348,8 @@ void IRAM_ATTR onAllocFailed(const size_t size, const uint32_t caps, const char*
   f.ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
   f.size = size;
   f.caps = caps;
-  f.freeBytes = heap_caps_get_free_size(CAPS);
+  // In flash: not callable with the cache off.
+  f.freeBytes = spi_flash_cache_enabled() ? heap_caps_get_free_size(CAPS) : 0;
   f.function = function;
   backtrace(f.pc, BACKTRACE);
   portENTER_CRITICAL_SAFE(&failLock);

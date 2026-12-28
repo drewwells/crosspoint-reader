@@ -2220,8 +2220,6 @@ void EpubReaderActivity::noteUserMove() {
   turnedSinceOpen = true;
   ownPlace = true;
   userMovedUnreported = true;
-  // Reading on past the prompt is an answer too, once it has been on screen to be read past.
-  if (syncOffer && syncGate.armed()) closeSyncOffer(false);
 }
 
 void EpubReaderActivity::reportShownPage(const int page, const int pageCount, const bool hasOffset,

@@ -1133,7 +1133,9 @@ void loop() {
 
   // The ROM console does not depend on Arduino USB CDC's connection state.
   if ((Serial || FREEINK_LOG_TRANSPORT == FREEINK_LOG_TRANSPORT_ROM_PRINTF) && millis() - lastMemPrint >= 10000) {
-    const auto heap = HalMemory::getInternalHeap();
+    MEMPROBE(memprobe::closeWindow();)
+    auto heap = HalMemory::getInternalHeap();
+    MEMPROBE(memprobe::readInternal(heap.freeBytes, heap.largestBlockBytes);)
     LOG_INF("MEM", "Free: %zu bytes, Total: %zu bytes, Min Free: %zu bytes, MaxAlloc: %zu bytes", heap.freeBytes,
             heap.totalBytes, heap.minFreeBytes, heap.largestBlockBytes);
 #ifdef BOARD_HAS_PSRAM

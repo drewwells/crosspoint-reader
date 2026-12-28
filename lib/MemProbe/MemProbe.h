@@ -5,6 +5,7 @@
 
 #if defined(CROSSPOINT_MEMPROBE) && CROSSPOINT_MEMPROBE
 
+#include <cstddef>
 #include <cstdint>
 
 #define MEMPROBE(...) __VA_ARGS__
@@ -32,7 +33,11 @@ enum class Step : uint8_t {
 void begin();
 // Main loop: prints what the probe collected.
 void poll();
-// Main loop, every 10 s: the lowest free internal memory since the last call.
+// Main loop, every 10 s, in this order: closeWindow() before the [MEM] line reads the heap,
+// readInternal() for that line, logWindow() after it.
+void closeWindow();
+// Free and largest free block of internal memory from one call.
+void readInternal(size_t& freeBytes, size_t& largestBlock);
 void logWindow();
 
 // Counted, for steps that may overlap themselves. `log` writes a step mark.

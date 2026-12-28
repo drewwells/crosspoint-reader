@@ -21,11 +21,15 @@ TEST(MemProbeClasses, Bounds) {
 TEST(MemProbeCensus, CountsBlocksAndPicksSizes) {
   memprobe::Census census{};
   memprobe::SizeTable table{};
-  for (int i = 0; i < 40; i++) memprobe::addBlock(census, table, 1636, true);
-  for (int i = 0; i < 100; i++) memprobe::addBlock(census, table, 32, true);
-  memprobe::addBlock(census, table, 16396, true);
-  memprobe::addBlock(census, table, 500, false);
-  memprobe::addBlock(census, table, 9000, false);
+  uint32_t address = 0x1000;
+  const auto add = [&](const uint32_t region, const uint32_t size, const bool used) {
+    memprobe::addBlock(census, table, region, address += 8, size, used);
+  };
+  for (int i = 0; i < 40; i++) add(1, 1636, true);
+  for (int i = 0; i < 100; i++) add(1, 32, true);
+  add(2, 16396, true);
+  add(1, 500, false);
+  add(2, 9000, false);
   memprobe::finishCensus(census, table);
 
   EXPECT_EQ(141u, census.usedBlocks);
@@ -35,20 +39,40 @@ TEST(MemProbeCensus, CountsBlocksAndPicksSizes) {
   EXPECT_EQ(2u, census.freeBlocks);
   EXPECT_EQ(9500u, census.freeBytes);
   EXPECT_EQ(9000u, census.largestFree);
-  EXPECT_EQ(16396u, census.largestUsed[0]);
-  EXPECT_EQ(1636u, census.largestUsed[1]);
+  EXPECT_EQ(16396u, census.largest[0].size);
+  EXPECT_EQ(1636u, census.largest[1].size);
   EXPECT_EQ(1636u, census.top[0].size);
   EXPECT_EQ(40u, census.top[0].count);
   EXPECT_EQ(16396u, census.top[1].size);
   EXPECT_EQ(32u, census.top[2].size);
   EXPECT_EQ(0u, census.top[3].count);
   EXPECT_EQ(0u, census.uncounted);
+  EXPECT_EQ(1u, census.regions[0].start);
+  EXPECT_EQ(140u, census.regions[0].usedBlocks);
+  EXPECT_EQ(500u, census.regions[0].freeBytes);
+  EXPECT_EQ(2u, census.regions[1].start);
+  EXPECT_EQ(16396u, census.regions[1].usedBytes);
+  EXPECT_EQ(9000u, census.regions[1].largestFree);
+  EXPECT_EQ(0u, census.regions[2].start);
+}
+
+TEST(MemProbeCensus, BlocksComparedWithTheBaseline) {
+  memprobe::Census baseline{};
+  memprobe::SizeTable table{};
+  for (uint32_t i = 0; i < memprobe::LARGEST_BLOCKS + 5; i++) {
+    memprobe::addBlock(baseline, table, 1, 0x1000 + i, 5000 + i, true);
+  }
+  EXPECT_EQ(5000u + memprobe::LARGEST_BLOCKS + 4, baseline.largest[0].size);
+  EXPECT_EQ(5005u, baseline.largest[memprobe::LARGEST_BLOCKS - 1].size);
+  EXPECT_EQ(memprobe::Seen::InBaseline, memprobe::seenIn(baseline, baseline.largest[3]));
+  EXPECT_EQ(memprobe::Seen::New, memprobe::seenIn(baseline, {0x9000, 20000}));
+  EXPECT_EQ(memprobe::Seen::Unknown, memprobe::seenIn(baseline, {0x9000, 4000}));
 }
 
 TEST(MemProbeCensus, FullSizeTableIsReported) {
   memprobe::Census census{};
   memprobe::SizeTable table{};
-  for (uint32_t i = 0; i < 200; i++) memprobe::addBlock(census, table, 16 + i * 4, true);
+  for (uint32_t i = 0; i < 200; i++) memprobe::addBlock(census, table, 1, i, 16 + i * 4, true);
   EXPECT_EQ(200u, census.usedBlocks);
   EXPECT_EQ(200u - memprobe::SIZE_SLOTS, census.uncounted);
 }

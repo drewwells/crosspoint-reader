@@ -124,3 +124,27 @@ TEST(MemProbeEpisode, HoveringDoesNotWalkAgainAtOnce) {
   EXPECT_EQ(Event::Started, tracker.update(59000, 1600, walk));
   EXPECT_TRUE(walk);
 }
+
+TEST(MemProbeWifi, CountsBySizeAndWhereItLanded) {
+  memprobe::WifiTally t{};
+  memprobe::tallyWifi(t, 2312, false, false);
+  memprobe::tallyWifi(t, 2312, true, false);
+  memprobe::tallyWifi(t, 100, false, false);
+  memprobe::tallyWifi(t, 1700, false, true);
+  EXPECT_EQ(4u, t.calls);
+  EXPECT_EQ(1u, t.external);
+  EXPECT_EQ(1u, t.failed);
+  EXPECT_EQ(1u, t.small);
+  EXPECT_EQ(2312u, t.sizes[0].size);
+  EXPECT_EQ(2u, t.sizes[0].calls);
+  EXPECT_EQ(1u, t.sizes[0].external);
+  EXPECT_EQ(1700u, t.sizes[1].size);
+}
+
+TEST(MemProbeWifi, SizesBeyondTheTableAreTotalled) {
+  memprobe::WifiTally t{};
+  for (uint32_t i = 0; i <= memprobe::WIFI_SIZES; i++) memprobe::tallyWifi(t, 1000 + i, true, false);
+  EXPECT_EQ(1u, t.other);
+  EXPECT_EQ(1u, t.otherExternal);
+  EXPECT_EQ(memprobe::WIFI_SIZES + 1, t.calls);
+}

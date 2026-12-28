@@ -1233,6 +1233,28 @@ void loop() {
         } else {
           logSerial.print("TAP_ERR\n");
         }
+#if defined(CROSSPOINT_MEMPROBE) && CROSSPOINT_MEMPROBE
+      } else if (cmd.startsWith("MEM ")) {
+        // A/B test build: CMD:MEM LIMIT 4096|1536, CMD:MEM WIFI (counts), CMD:MEM HOLD|RELEASE (keep a
+        // saved network up with no screen asking).
+        static wifiservice::Lease memLease;
+        const String arg = cmd.substring(4);
+        bool ok = true;
+        if (arg == "LIMIT 4096") {
+          ok = memprobe::setMallocLimit(4096);
+        } else if (arg == "LIMIT 1536") {
+          ok = memprobe::setMallocLimit(1536);
+        } else if (arg == "WIFI") {
+          memprobe::logWifi();
+        } else if (arg == "HOLD") {
+          memLease.hold(wifiservice::Reason::User);
+        } else if (arg == "RELEASE") {
+          memLease.drop();
+        } else {
+          ok = false;
+        }
+        logSerial.print(ok ? "MEM_OK\n" : "MEM_ERR\n");
+#endif
       } else if (cmd.startsWith("NETS ")) {
         logSerial.print(handleTestNetworks(cmd.substring(5)) ? "NETS_OK\n" : "NETS_ERR\n");
       } else if (cmd == "WIFI OFF") {

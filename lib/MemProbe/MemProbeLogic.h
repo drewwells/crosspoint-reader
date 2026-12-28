@@ -223,4 +223,48 @@ class EpisodeTracker {
   bool active_ = false;
 };
 
+// Requests seen by the Wi-Fi driver's malloc, by exact size. No allocation, no log: the caller runs it
+// under a spinlock inside the allocation itself.
+constexpr size_t WIFI_SIZES = 24;
+constexpr uint32_t WIFI_SMALL = 512;  // up to this size only a total is kept
+
+struct WifiSize {
+  uint32_t size;  // 0 = unused slot
+  uint32_t calls;
+  uint32_t external;  // of those, returned from external RAM
+};
+
+struct WifiTally {
+  uint32_t calls;
+  uint32_t external;
+  uint32_t failed;
+  uint32_t small;
+  uint32_t smallExternal;
+  uint32_t other;  // bigger than WIFI_SMALL, no slot left
+  uint32_t otherExternal;
+  WifiSize sizes[WIFI_SIZES];
+};
+
+__attribute__((always_inline)) inline void tallyWifi(WifiTally& t, const uint32_t size, const bool external,
+                                                     const bool failed) {
+  t.calls++;
+  if (external) t.external++;
+  if (failed) t.failed++;
+  if (size <= WIFI_SMALL) {
+    t.small++;
+    if (external) t.smallExternal++;
+    return;
+  }
+  for (size_t i = 0; i < WIFI_SIZES; i++) {
+    WifiSize& slot = t.sizes[i];
+    if (slot.size != 0 && slot.size != size) continue;
+    slot.size = size;
+    slot.calls++;
+    if (external) slot.external++;
+    return;
+  }
+  t.other++;
+  if (external) t.otherExternal++;
+}
+
 }  // namespace memprobe

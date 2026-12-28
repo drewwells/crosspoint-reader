@@ -49,6 +49,12 @@ void clear(Step step);
 // A step mark with no state change.
 void note(const char* what);
 
+// A/B test only. The size above which malloc tries external RAM: 4096 (the core's) or 1536 (the fix).
+// Prints the Wi-Fi malloc counts, then starts them again. False for any other value.
+bool setMallocLimit(uint32_t bytes);
+// Prints the Wi-Fi driver's malloc counts since the last limit change, with the link state.
+void logWifi();
+
 class Scope {
  public:
   explicit Scope(const Step step, const bool log = true) : step(step), log(log) { enter(step, log); }

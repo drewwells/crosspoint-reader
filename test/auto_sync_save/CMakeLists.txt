@@ -9,6 +9,7 @@ target_include_directories(AutoSyncSaveTest PRIVATE
   ${REPO_ROOT}/src
   ${REPO_ROOT}/lib/PlaceSync
   ${REPO_ROOT}/lib/WifiPolicy
+  ${REPO_ROOT}/lib/MemProbe
 )
 
 target_compile_definitions(AutoSyncSaveTest PRIVATE BOARD_HAS_PSRAM)

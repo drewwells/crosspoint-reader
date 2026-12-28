@@ -295,7 +295,9 @@ void tick(const bool bluetoothFirst) {
   bool saveDue;
   {
     std::lock_guard<std::mutex> lock(stateMutex);
-    if (enabled && !openBook.path.empty() && !store.find(openBook.path) && store.use(openBook.path, account)) {
+    const placesync::Entry* open = openBook.path.empty() ? nullptr : store.find(openBook.path);
+    // Switched on, or another account, while the book was already open.
+    if (enabled && !openBook.path.empty() && (!open || open->account != account) && store.use(openBook.path, account)) {
       openBook.fetchDue = true;
       openBook.shown = false;  // wait for the page to report its place
     }

@@ -3,6 +3,7 @@
 #include <ArduinoJson.h>
 #include <HalMemory.h>
 #include <Logging.h>
+#include <MemProbe.h>
 #include <SecureHttpClient.h>
 
 #include <string>
@@ -135,6 +136,7 @@ KOReaderSyncClient::Error KOReaderSyncClient::createUser() {
 
 KOReaderSyncClient::Error KOReaderSyncClient::getProgress(const std::string& documentHash,
                                                           KOReaderProgress& outProgress) {
+  MEMPROBE(const memprobe::Scope probe(memprobe::Step::Fetch);)
   lastHttpCode = 0;
   if (!KOREADER_STORE.hasCredentials()) {
     LOG_DBG("KOSync", "No credentials configured");
@@ -237,6 +239,7 @@ KOReaderSyncClient::Error KOReaderSyncClient::getProgress(const std::string& doc
 }
 
 KOReaderSyncClient::Error KOReaderSyncClient::updateProgress(const KOReaderProgress& progress) {
+  MEMPROBE(const memprobe::Scope probe(memprobe::Step::Send);)
   lastHttpCode = 0;
   if (!KOREADER_STORE.hasCredentials()) {
     LOG_DBG("KOSync", "No credentials configured");

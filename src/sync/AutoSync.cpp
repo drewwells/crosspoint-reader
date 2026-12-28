@@ -6,6 +6,7 @@
 #include <BuildScratch.h>
 #include <CrossPointPosition.h>
 #include <Epub.h>
+#include <HalMemory.h>
 #include <HalStorage.h>
 #include <KOReaderCredentialStore.h>
 #include <KOReaderDocumentId.h>
@@ -34,6 +35,13 @@ constexpr char STORE_BACKUP_PATH[] = "/.crosspoint/placesync.bin.bak";
 constexpr size_t STORE_CAP = 64 * 1024;
 // The task runs the mapper and one TLS request; it exists only while there is work.
 constexpr uint32_t TASK_STACK = 16384;
+// Free internal memory needed to start a sync: its stack and TLS session held 45 to 55 KB, a
+// chapter build beside it 15 to 25 KB, and calm levels with Wi-Fi on were 99 to 112 KB. With
+// Wi-Fi on, 80 KB is also taken for about 20 ms at a time, whatever the reader does; no
+// threshold below the calm level leaves room for that on top of a sync.
+constexpr size_t MIN_INTERNAL_FREE = 80 * 1024;
+// A shortage lasting this long is backed off like a failure, which lets the radio go.
+constexpr uint32_t MEMORY_WAIT_MS = 10000;
 constexpr uint32_t ACCOUNT_CHECK_MS = 500;
 constexpr uint32_t SAVE_DELAY_MS = 5000;
 // A failed save is tried again after this, doubling while the card keeps refusing.
@@ -383,8 +391,24 @@ void tick(const bool bluetoothFirst) {
   } else {
     lease.hold(wifiservice::Reason::Background);
   }
-  const bool online =
-      !due.empty() && wifiservice::state() == wifiservice::State::Connected && WiFi.status() == WL_CONNECTED;
+  bool online = !due.empty() && wifiservice::state() == wifiservice::State::Connected && WiFi.status() == WL_CONNECTED;
+  // Internal memory only: the default heap counts PSRAM, which the stack and radio cannot use.
+  // Nothing is changed by waiting, so what is due stays due.
+  static bool wasShort = false;
+  static uint32_t shortSince = 0;
+  if (online && HalMemory::getInternalHeap().freeBytes < MIN_INTERNAL_FREE) {
+    online = false;
+    if (!wasShort) shortSince = now;
+    wasShort = true;
+    if (now - shortSince >= MEMORY_WAIT_MS) {
+      wasShort = false;
+      LOG_INF("PSY", "Sync put off: low memory");
+      std::lock_guard<std::mutex> lock(stateMutex);
+      gate.failed(now);
+    }
+  } else {
+    wasShort = false;
+  }
   if (!online && !saveDue) return;
 
   job = std::make_unique<Job>();

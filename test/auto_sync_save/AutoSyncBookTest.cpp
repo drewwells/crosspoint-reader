@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Epub.h>
+#include <HalMemory.h>
 #include <KOReaderDocumentId.h>
 #include <KOReaderSyncClient.h>
 #include <WiFi.h>
@@ -16,12 +17,13 @@
 // so it goes on answering for that name with the earlier book's place.
 namespace {
 bool online = false;
-}
+bool radioHeld = false;
+}  // namespace
 
 namespace wifiservice {
 State state() { return online ? State::Connected : State::Off; }
-void Lease::hold(Reason) {}
-void Lease::drop() {}
+void Lease::hold(Reason) { radioHeld = true; }
+void Lease::drop() { radioHeld = false; }
 }  // namespace wifiservice
 namespace syncEngine {
 std::string documentId(const std::string&) { return "the file name"; }
@@ -62,6 +64,7 @@ class AutoSyncBook : public ::testing::Test {
  protected:
   // The first book is open and synced at 60%.
   void SetUp() override {
+    fakeHeap::internalFree = 99768;
     Epub::loads = true;
     fakeCard::content = "first book";
     fakeServer::xpath = "earlier";
@@ -131,5 +134,43 @@ TEST_F(AutoSyncBook, TheSameBookStillGoesBackToItsUnsentPlace) {
   placesync::Place unsent;
   EXPECT_TRUE(autosync::bookOpened(BOOK, false, unsent));
   EXPECT_EQ(unsent.offset, at(0.7f).offset);
+}
+
+// Free internal memory as measured: calm with Wi-Fi on, and inside the 21 ms drop.
+constexpr size_t CALM = 99768;
+constexpr size_t IN_THE_DROP = 19228;
+
+class AutoSyncMemory : public AutoSyncBook {};
+
+TEST_F(AutoSyncMemory, AShortDropDelaysTheSendOnlyUntilItIsOver) {
+  turnTo(0.7f);
+  setOnline(true);
+  fakeHeap::internalFree = IN_THE_DROP;
+  fakeMillis += 100;
+  autosync::tick(false);
+  EXPECT_EQ(fakeServer::sends, 0u);
+  fakeHeap::internalFree = CALM;
+  fakeMillis += 100;
+  autosync::tick(false);
+  EXPECT_EQ(fakeServer::sends, 1u);
+}
+
+TEST_F(AutoSyncMemory, ALastingShortageKeepsThePlacePendingAndLetsTheRadioRest) {
+  turnTo(0.7f);
+  autosync::bookClosed(BOOK);
+  fakeHeap::internalFree = IN_THE_DROP;
+  setOnline(true);
+  int held = 0;
+  for (int pass = 0; pass < 6000; pass++) {  // ten minutes
+    fakeMillis += 100;
+    autosync::tick(false);
+    if (radioHeld) held++;
+  }
+  EXPECT_EQ(fakeServer::sends, 0u);
+  EXPECT_LT(held, 1500);
+  fakeHeap::internalFree = CALM;
+  fakeMillis += 1800000;
+  run();
+  EXPECT_EQ(fakeServer::sends, 1u);
 }
 }  // namespace

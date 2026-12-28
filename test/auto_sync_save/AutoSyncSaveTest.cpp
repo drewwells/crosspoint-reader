@@ -72,6 +72,31 @@ class AutoSyncSave : public ::testing::Test {
   }
 };
 
+constexpr char RECORDS[] = "/.crosspoint/placesync.bin";
+constexpr char RECORDS_BAK[] = "/.crosspoint/placesync.bin.bak";
+
+// The records as saved after turning to `page`.
+std::string recordsAt(const uint16_t page) {
+  turnTo(page);
+  run(SAVED_AFTER_MS);
+  return fakeCard::saved;
+}
+
+// The page the reader would be sent back to for a book opened with no saved place.
+uint32_t unsentOffset() {
+  placesync::Place unsent;
+  return autosync::bookOpened(BOOK, false, unsent) ? unsent.offset : 0;
+}
+
+TEST_F(AutoSyncSave, DamagedRecordsFallBackToTheBackup) {
+  const std::string good = recordsAt(4);
+  recordsAt(9);
+  fakeCard::files = {{RECORDS, "damaged"}, {RECORDS_BAK, good}};
+  autosync::begin();
+  EXPECT_EQ(unsentOffset(), 400u);
+  fakeCard::files.clear();
+}
+
 TEST_F(AutoSyncSave, AFailedSaveIsTriedAgainUntilItWorks) {
   for (bool* failure : {&fakeCard::openFails, &fakeCard::shortWrite, &fakeCard::closeFails, &fakeCard::replaceFails}) {
     fakeCard::attempts = 0;

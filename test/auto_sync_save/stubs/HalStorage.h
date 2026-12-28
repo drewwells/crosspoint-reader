@@ -2,6 +2,7 @@
 // A card that can refuse each step of saving the sync records.
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <string>
 
 namespace fakeCard {
@@ -9,6 +10,7 @@ inline bool openFails = false, shortWrite = false, closeFails = false, replaceFa
 inline unsigned attempts = 0;
 inline unsigned replaceFailuresLeft = 0;
 inline std::string written, saved;
+inline std::map<std::string, std::string> files;  // what there is to read at start
 inline std::function<void()> duringWrite;
 }  // namespace fakeCard
 
@@ -27,7 +29,13 @@ class HalStorage {
  public:
   bool exists(const char*) { return true; }
   bool ensureDirectoryExists(const char*) { return true; }
-  bool readFileToString(const char*, const std::string&, size_t, std::string&) { return false; }
+  bool readFileToString(const char*, const std::string& path, size_t, std::string& out) {
+    const auto found = fakeCard::files.find(path);
+    if (found == fakeCard::files.end()) return false;
+    out = found->second;
+    return true;
+  }
+  bool remove(const char* path) { return fakeCard::files.erase(path) > 0; }
   bool openFileForWrite(const char*, const char*, HalFile&) {
     ++fakeCard::attempts;
     return !fakeCard::openFails;

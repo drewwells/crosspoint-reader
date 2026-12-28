@@ -24,6 +24,9 @@ class HalStorage {
   bool rename(const char* from, const char* to) { return card.rename(from, to); }
   String readFile(const char* path) { return card.readFile(path); }
   bool writeFile(const char* path, const String& content) { return card.writeFile(path, content); }
+  bool openFileForWrite(const char* module, const char* path, HalFile& file) {
+    return card.openFileForWrite(module, path, file.file);
+  }
   bool openFileForRead(const char* module, const char* path, HalFile& file) {
     return card.openFileForRead(module, path, file.file);
   }

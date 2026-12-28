@@ -10,21 +10,38 @@
 namespace {
 // A power cut inside a rename can leave both names on the same clusters. Removing one of them then frees
 // what the other holds, so that is only safe once their contents are known to differ.
-bool knownToDiffer(const char* path, const char* other) {
+enum class Compare : uint8_t { Same, Differ, Unknown };
+Compare compareFiles(const char* path, const char* other) {
   HalFile a;
   HalFile b;
-  if (!Storage.openFileForRead("PERSIST", path, a) || !Storage.openFileForRead("PERSIST", other, b)) return false;
+  if (!Storage.openFileForRead("PERSIST", path, a) || !Storage.openFileForRead("PERSIST", other, b))
+    return Compare::Unknown;
   const size_t sizeA = a.fileSize();
   const size_t sizeB = b.fileSize();
   uint8_t chunkA[64];
   uint8_t chunkB[64];
   for (size_t left = sizeA < sizeB ? sizeA : sizeB; left > 0;) {
     const size_t want = left < sizeof(chunkA) ? left : sizeof(chunkA);
-    if (a.read(chunkA, want) != static_cast<int>(want) || b.read(chunkB, want) != static_cast<int>(want)) return false;
-    if (memcmp(chunkA, chunkB, want) != 0) return true;
+    if (a.read(chunkA, want) != static_cast<int>(want) || b.read(chunkB, want) != static_cast<int>(want))
+      return Compare::Unknown;
+    if (memcmp(chunkA, chunkB, want) != 0) return Compare::Differ;
     left -= want;
   }
-  return sizeA != sizeB;
+  return sizeA != sizeB ? Compare::Differ : Compare::Same;
+}
+
+// An identical backup can be on the file's own clusters only after a cut rename. A cut save leaves its .tmp
+// beside them, and markRename() makes one before the renames that have none.
+bool isStaleBackup(const char* path, const std::string& backup) {
+  const Compare compared = compareFiles(path, backup.c_str());
+  if (compared != Compare::Same) return compared == Compare::Differ;
+  return !Storage.exists((std::string(path) + ".tmp").c_str());
+}
+
+void markRename(const char* path) {
+  const std::string tmp = std::string(path) + ".tmp";
+  HalFile file;
+  if (!Storage.exists(tmp.c_str())) Storage.openFileForWrite("PERSIST", tmp.c_str(), file);
 }
 }  // namespace
 
@@ -60,14 +77,15 @@ bool PersistableStoreBase::readDocFromFile(const char* path, JsonDocument& doc) 
   if (!Storage.exists(path)) {
     if (!Storage.exists(backup.c_str())) return false;  // Expected on first boot — not an error.
     // If the rename fails, readFile() below still reads the backup.
+    markRename(path);
     if (!Storage.rename(backup.c_str(), path)) LOG_ERR("PERSIST", "Failed to restore %s", path);
   }
   String json = Storage.readFile(path);
   auto error = deserializeJson(doc, json);
   if (!error) {
-    // The main file wins. A stale backup left beside it would replace it during the next save.
-    // One that may be on the same clusters stays.
-    if (Storage.exists(path) && Storage.exists(backup.c_str()) && knownToDiffer(path, backup.c_str())) {
+    // The main file wins. A stale backup left beside it would replace it during the next save, or bring
+    // back a file that was deleted over USB. One that may be on the same clusters stays.
+    if (Storage.exists(path) && Storage.exists(backup.c_str()) && isStaleBackup(path, backup)) {
       Storage.remove(backup.c_str());
     }
     return true;
@@ -77,6 +95,7 @@ bool PersistableStoreBase::readDocFromFile(const char* path, JsonDocument& doc) 
   // Only a backup that parses may take the damaged file's place. It differs from the damaged file, so
   // removing that one cannot take the backup's clusters with it.
   if (deserializeJson(doc, Storage.readFile(backup.c_str()))) return false;
+  markRename(path);
   if (!Storage.remove(path) || !Storage.rename(backup.c_str(), path)) LOG_ERR("PERSIST", "Failed to restore %s", path);
   return true;
 }

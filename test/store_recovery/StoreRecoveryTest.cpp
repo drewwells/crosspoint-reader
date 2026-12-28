@@ -175,8 +175,8 @@ TEST_F(StoreRecovery, LoadingAfterACutRenameFreesNothingTheStoreHolds) {
     bool duringSave;
   };
   for (const Case& c :
-       {Case{"save: file to backup", OLD, nullptr, 3, true}, Case{"recovery: backup to file", nullptr, OLD, 1, false},
-        Case{"recovery over a damaged file", "{", OLD, 2, false}}) {
+       {Case{"save: file to backup", OLD, nullptr, 3, true}, Case{"recovery: backup to file", nullptr, OLD, 2, false},
+        Case{"recovery over a damaged file", "{", OLD, 3, false}}) {
     SCOPED_TRACE(c.name);
     reboot();
     card({});
@@ -228,6 +228,27 @@ TEST_F(StoreRecovery, AMoveThatCannotFinishMovesNothing) {
   EXPECT_EQ(get(PATH), NEW);
   EXPECT_EQ(get(BAK), OLD);
   EXPECT_FALSE(has(TO));
+}
+
+// A save of unchanged content cut before the backup goes: two real copies, and no .tmp.
+TEST_F(StoreRecovery, AnIdenticalBackupOfAFinishedSaveDoesNotBringADeletedFileBack) {
+  card({{PATH, OLD}, {BAK, OLD}});
+  EXPECT_EQ(load(), 1);
+  EXPECT_FALSE(has(BAK));
+  Storage.remove(PATH);  // by hand, over USB
+  EXPECT_EQ(load(), 0);
+}
+
+// A cut inside the recovery rename leaves two names on one chain even without a .tmp before it.
+TEST_F(StoreRecovery, ARecoveryWithoutATemporaryIsStillSafeToCut) {
+  card({{BAK, OLD}});
+  fakeSd::cutInside = 2;  // the mark is made first
+  EXPECT_THROW(load(), fakeSd::PowerCut);
+  reboot();
+  ASSERT_TRUE(has(PATH) && has(BAK));
+  EXPECT_EQ(load(), 1);
+  writeOtherFiles();
+  EXPECT_EQ(load(), 1);
 }
 
 TEST_F(StoreRecovery, ABackupThatCannotBeComparedIsKept) {

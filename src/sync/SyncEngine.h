@@ -22,8 +22,8 @@ std::string documentId(const std::string& bookPath);
 
 // What the server holds at the start of a sync.
 struct Pull {
-  std::string documentHash;      // empty: the document id could not be calculated
-  bool extensionsSynced = true;  // false: Sync Clippings is enabled and failed; progress was not fetched
+  std::string documentHash;                                   // empty: the document id could not be calculated
+  bool extensionsSynced = true;                               // false: Sync Clippings is enabled and failed
   KOReaderSyncClient::Error result = KOReaderSyncClient::OK;  // NOT_FOUND: the server has no progress
   KOReaderProgress remote;
   // Smart sync only: the record stored under the other match method's id, for

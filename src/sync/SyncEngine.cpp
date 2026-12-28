@@ -55,8 +55,8 @@ syncEngine::Pull syncEngine::pull(const std::string& bookPath, const bool smartS
   pull.documentHash = documentIdFor(bookPath, method);
   if (pull.documentHash.empty()) return pull;
 
+  // A failed clipping sync is reported; it does not stop the reading place.
   pull.extensionsSynced = syncExtensions(bookPath, pull.documentHash);
-  if (!pull.extensionsSynced) return pull;
 
   pull.result = KOReaderSyncClient::getProgress(pull.documentHash, pull.remote);
   LOG_DBG("SYNC", "Remote progress: result=%d http=%d doc=%s", pull.result, KOReaderSyncClient::lastHttpCode,

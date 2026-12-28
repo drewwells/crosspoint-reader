@@ -5,6 +5,7 @@
 #include <string>
 
 struct PersistableStoreBase {
+  static bool canReplace(const char*) { return true; }
   static bool writeDocToFile(const char* path, const JsonDocument& doc) {
     std::string json;
     serializeJson(doc, json);

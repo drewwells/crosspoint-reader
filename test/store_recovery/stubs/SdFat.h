@@ -35,8 +35,8 @@ class FsBlockDeviceInterface {
 
 namespace fakeSd {
 struct PowerCut {};
-inline std::map<std::string, int> names;     // name -> chain, 0 while empty
-inline std::map<int, std::string> chains;    // what a chain holds, also after it is freed
+inline std::map<std::string, int> names;   // name -> chain, 0 while empty
+inline std::map<int, std::string> chains;  // what a chain holds, also after it is freed
 inline std::set<int> used;
 inline unsigned mutation = 0, cutAfter = 0, cutInside = 0;
 inline bool fileSyncFails = false;

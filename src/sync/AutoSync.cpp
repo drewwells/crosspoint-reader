@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #include <BuildScratch.h>
 #include <CrossPointPosition.h>
+#include <CutRename.h>
 #include <Epub.h>
 #include <HalMemory.h>
 #include <HalStorage.h>
@@ -108,8 +109,9 @@ void writeStore() {
     data = store.encode();
   }
   Storage.ensureDirectoryExists("/.crosspoint");
-  bool written;
-  {
+  // The temporary file is truncated and the replace removes: neither may meet a cut rename's second name.
+  bool written = cutRename::park(STORE_PATH);
+  if (written) {
     HalFile file;
     written =
         Storage.openFileForWrite("PSY", STORE_TMP_PATH, file) && file.write(data.data(), data.size()) == data.size();
@@ -349,15 +351,15 @@ void begin() {
   std::string data;
   std::string backup;
   bool stale = false;
+  const bool alone = cutRename::park(STORE_PATH);
   const bool read = Storage.readFileToString("PSY", STORE_PATH, STORE_CAP, data);
   // The backup is what an interrupted replace leaves behind.
   const bool readBackup = Storage.readFileToString("PSY", STORE_BACKUP_PATH, STORE_CAP, backup);
   {
     std::lock_guard<std::mutex> lock(stateMutex);
     if (read && store.decode(data)) {
-      // The next replace would put it back over the file for a moment. An identical one may be the
-      // same clusters after a cut rename, and stays.
-      stale = readBackup && backup != data;
+      // The next replace would put it back over the file for a moment.
+      stale = alone && readBackup;
     } else if (!(readBackup && store.decode(backup)) && (read || readBackup)) {
       LOG_ERR("PSY", "Sync records unreadable; starting empty");
     }

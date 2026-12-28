@@ -58,6 +58,7 @@ class AutoSyncSave : public ::testing::Test {
  protected:
   void SetUp() override {
     fakeCard::openFails = fakeCard::shortWrite = fakeCard::closeFails = fakeCard::replaceFails = false;
+    fakeCard::parkFails = false;
     fakeTaskFails = false;
     fakeCard::duringWrite = nullptr;
     fakeMillis += 3600000;
@@ -112,7 +113,8 @@ TEST_F(AutoSyncSave, AStaleBackupBesideGoodRecordsIsRemovedAtStart) {
 }
 
 TEST_F(AutoSyncSave, AFailedSaveIsTriedAgainUntilItWorks) {
-  for (bool* failure : {&fakeCard::openFails, &fakeCard::shortWrite, &fakeCard::closeFails, &fakeCard::replaceFails}) {
+  for (bool* failure : {&fakeCard::openFails, &fakeCard::shortWrite, &fakeCard::closeFails, &fakeCard::replaceFails,
+                        &fakeCard::parkFails}) {
     fakeCard::attempts = 0;
     fakeCard::saved.clear();
     *failure = true;

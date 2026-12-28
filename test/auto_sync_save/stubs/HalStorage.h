@@ -7,6 +7,7 @@
 
 namespace fakeCard {
 inline bool openFails = false, shortWrite = false, closeFails = false, replaceFails = false;
+inline bool parkFails = false;
 inline unsigned attempts = 0;
 inline unsigned replaceFailuresLeft = 0;
 inline std::string written, saved;

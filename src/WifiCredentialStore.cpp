@@ -111,6 +111,7 @@ bool WifiCredentialStore::fromJson(JsonVariantConst doc) {
 }
 
 bool WifiCredentialStore::addCredential(const std::string& ssid, const std::string& password) {
+  if (frozen()) return false;
   {
     std::lock_guard<std::mutex> lock(credentialMutex);
 
@@ -138,6 +139,7 @@ bool WifiCredentialStore::addCredential(const std::string& ssid, const std::stri
 }
 
 bool WifiCredentialStore::removeCredential(const std::string& ssid) {
+  if (frozen()) return false;
   {
     std::lock_guard<std::mutex> lock(credentialMutex);
     const auto cred = find_if(credentials.begin(), credentials.end(),
@@ -200,6 +202,7 @@ bool WifiCredentialStore::hasSavedCredential(const std::string& ssid) const {
 }
 
 void WifiCredentialStore::setLastConnectedSsid(const std::string& ssid) {
+  if (frozen()) return;
   {
     std::lock_guard<std::mutex> lock(credentialMutex);
     if (lastConnectedSsid == ssid) return;

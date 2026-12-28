@@ -33,6 +33,12 @@ class WifiCredentialStore : public PersistableStore<WifiCredentialStore> {
   // I/O; saveToFile() snapshots under this mutex from toJson().
   mutable std::mutex credentialMutex;
   std::atomic<uint32_t> revision_{0};
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+  std::atomic<bool> writesFrozen_{false};
+  bool frozen() const { return writesFrozen_.load(); }
+#else
+  static constexpr bool frozen() { return false; }
+#endif
 
   static constexpr size_t MAX_NETWORKS = 8;
   static constexpr size_t MAX_PASSWORD_LENGTH = 64;
@@ -46,6 +52,11 @@ class WifiCredentialStore : public PersistableStore<WifiCredentialStore> {
   static const char* getFilePath() { return "/.crosspoint/wifi.json"; }
   void toJson(JsonDocument& doc) const;
   bool fromJson(JsonVariantConst doc);
+
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+  // While a bench test is running: no change to the saved networks, in memory or on the card.
+  void freezeWrites(const bool frozenNow) { writesFrozen_.store(frozenNow); }
+#endif
 
   // Credential management
   bool addCredential(const std::string& ssid, const std::string& password);

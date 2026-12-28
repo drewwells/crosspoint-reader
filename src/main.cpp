@@ -97,6 +97,10 @@ static unsigned long debugWifiStartedAt = 0;
 static constexpr unsigned long kWifiDebugConnectTimeoutMs = 30000;
 static std::unique_ptr<CrossPointWebServer> debugWebServer;
 static wifiservice::Radio debugRadio;
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+// Keeps the hook's link up once the radio is given back to the service.
+static wifiservice::Lease debugLease;
+#endif
 
 // Fonts
 EpdFont notosans14RegularFont(&notosans_14_regular);
@@ -1026,6 +1030,35 @@ static bool parseSerialNumber(const char* start, const char* end, long& value) {
   value = strtol(start, &next, 10);
   return next != start && next == end && errno != ERANGE && value >= 0;
 }
+
+// CMD:NETS SET name|password;name|password   join from this made-up list, held in memory
+// CMD:NETS EMPTY                             as with no saved network
+// CMD:NETS RESTORE                           back to the saved networks
+// Nothing from either list is printed.
+static bool handleTestNetworks(const String& args) {
+  if (args == "RESTORE") {
+    wifiservice::useSavedNetworks();
+    return true;
+  }
+  std::vector<wifipolicy::Network> networks;
+  if (args.startsWith("SET ")) {
+    int from = 4;
+    while (from < static_cast<int>(args.length())) {
+      int end = args.indexOf(';', from);
+      if (end < 0) end = args.length();
+      const String entry = args.substring(from, end);
+      const int sep = entry.indexOf('|');
+      if (sep <= 0) return false;
+      networks.push_back({entry.substring(0, sep).c_str(), entry.substring(sep + 1).c_str()});
+      from = end + 1;
+    }
+    if (networks.empty()) return false;
+  } else if (args != "EMPTY") {
+    return false;
+  }
+  wifiservice::useTestNetworks(std::move(networks));
+  return true;
+}
 #endif
 
 void loop() {
@@ -1180,6 +1213,14 @@ void loop() {
         } else {
           logSerial.print("TAP_ERR\n");
         }
+      } else if (cmd.startsWith("NETS ")) {
+        logSerial.print(handleTestNetworks(cmd.substring(5)) ? "NETS_OK\n" : "NETS_ERR\n");
+      } else if (cmd == "WIFI OFF") {
+        debugWifiConnecting = false;
+        debugWebServer.reset();
+        debugLease.drop();
+        debugRadio.give();
+        logSerial.print("WIFI_OFF_OK\n");
       } else if (cmd.startsWith("WIFI:")) {
         const String rest = cmd.substring(5);
         const int sep = rest.indexOf(':');
@@ -1209,6 +1250,10 @@ void loop() {
       LOG_INF("DEBUGHOOK", "WiFi connected, IP=%s", WiFi.localIP().toString().c_str());
       debugWebServer.reset(new CrossPointWebServer());
       debugWebServer->begin(renderer);
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+      debugLease.hold(wifiservice::Reason::User);
+      debugRadio.give();
+#endif
       LOG_INF("DEBUGHOOK", "Web server running: %d", debugWebServer->isRunning());
     } else if (millis() - debugWifiStartedAt > kWifiDebugConnectTimeoutMs) {
       // Invalid credentials must not hold the device awake indefinitely.

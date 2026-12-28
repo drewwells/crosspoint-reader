@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // The station connection on boards with PSRAM. Features hold a Lease while they need the
 // network; a task joins a saved network, retries, and turns the radio off when no lease is
@@ -97,6 +98,13 @@ void prepareSleep();
 // Stops the service's Wi-Fi calls for good; the caller turns the radio off.
 void shutdown();
 
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+// Bench tests: join from this list, held in memory, instead of the saved networks. Nothing is
+// written to the Wi-Fi file until useSavedNetworks().
+void useTestNetworks(std::vector<wifipolicy::Network> networks);
+void useSavedNetworks();
+#endif
+
 #else
 
 class Lease {
@@ -122,6 +130,10 @@ inline void tick(const MainLoop&) {}
 inline bool claimsRadio() { return false; }
 inline void prepareSleep() {}
 inline void shutdown() {}
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+inline void useTestNetworks(std::vector<wifipolicy::Network>) {}
+inline void useSavedNetworks() {}
+#endif
 
 #endif
 

@@ -47,6 +47,13 @@ std::string publishedSsid;
 std::atomic<bool> claimed{false};
 TaskHandle_t task = nullptr;
 
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+// Main loop only.
+bool testing = false;
+bool testListChanged = false;
+std::vector<wifipolicy::Network> testNetworks;
+#endif
+
 void publish() {
   published = static_cast<State>(policy.state());
   publishedSsid = policy.ssid();
@@ -177,6 +184,18 @@ void syncStore(const bool needed, const State now, const std::string& network) {
   static uint32_t seenRevision = 0;
   static std::string savedLast;
 
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+  if (testListChanged) {
+    testListChanged = false;
+    seenRevision = WIFI_STORE.revision() - 1;
+    if (testing) {
+      std::lock_guard<std::mutex> lock(stateMutex);
+      policy.setSaved(testNetworks, "");
+    }
+  }
+  if (testing) return;
+#endif
+
   if (needed && !loaded) {
     RenderLock lock(RenderLock::Mode::Try);
     if (!lock.ownsLock()) return;
@@ -213,6 +232,28 @@ void syncStore(const bool needed, const State now, const std::string& network) {
 }
 
 }  // namespace
+
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+void useTestNetworks(std::vector<wifipolicy::Network> networks) {
+  // Loaded first, so that any rewrite of an old file happens before writes are frozen.
+  if (!testing) WIFI_STORE.loadFromFile();
+  WIFI_STORE.freezeWrites(true);
+  testNetworks = std::move(networks);
+  testing = true;
+  testListChanged = true;
+  wake();
+}
+
+void useSavedNetworks() {
+  if (!testing) return;
+  testing = false;
+  testNetworks.clear();
+  WIFI_STORE.freezeWrites(false);
+  WIFI_STORE.loadFromFile();
+  testListChanged = true;
+  wake();
+}
+#endif
 
 void Lease::hold(const Reason reason) {
   if (held_) return;

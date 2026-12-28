@@ -105,6 +105,10 @@ class Policy {
  public:
   // Call before the first step and whenever the saved networks change.
   void setSaved(const std::vector<Network>& networks, const std::string& lastSsid);
+  // Saved networks without a password are joined only when this is on. Off at first.
+  void setAutoJoinOpen(bool on);
+  // Whether the current link may be joined again by itself once it drops.
+  bool mayRejoin() const { return phase_ != Phase::Connected || find(ssid_) != nullptr; }
   Action step(const Inputs& in, uint32_t nowMs);
   // Whether the next steps need the radio. False between retries, so the caller can leave the
   // CPU slow and the radio to others while a request is still held. Ignores `blocked`.
@@ -120,6 +124,8 @@ class Policy {
  private:
   enum class Phase : uint8_t { Rest, Scanning, Joining, Connected };
 
+  // Picks the networks that may be joined automatically.
+  void applySaved();
   const Network* find(const std::string& ssid) const;
   Action beginRound(const Inputs& in, uint32_t now);
   Action startScan(uint32_t now);
@@ -129,7 +135,9 @@ class Policy {
   Action radioOff(State state);
   bool waiting(const Inputs& in, uint32_t now) const;
 
-  std::vector<Network> saved_;
+  std::vector<Network> allSaved_;
+  std::vector<Network> saved_;  // those to join automatically
+  bool autoJoinOpen_ = false;
   std::string lastSsid_;
   bool savedKnown_ = false;
   bool savedChanged_ = false;

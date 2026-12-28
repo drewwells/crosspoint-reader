@@ -66,6 +66,7 @@ SettingsSection sectionFor(const SettingInfo& setting) {
     return SettingsSection::Library;
   }
   if (setting.valuePtr == &CrossPointSettings::sleepTimeoutMinutes) return SettingsSection::Display;
+  if (setting.valuePtr == &CrossPointSettings::autoJoinOpenWifi) return SettingsSection::Network;
   if (setting.category == StrId::STR_CAT_DISPLAY) return SettingsSection::Display;
   if (setting.category == StrId::STR_CAT_READER) return SettingsSection::Reader;
   if (setting.category == StrId::STR_CAT_CONTROLS) return SettingsSection::Controls;

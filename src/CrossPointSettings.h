@@ -361,6 +361,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t uiTheme = LYRA;
   // Sunlight fading compensation
   uint8_t fadingFix = 0;
+  // Saved networks without a password are joined only when picked by hand unless this is on.
+  uint8_t autoJoinOpenWifi = 0;
   // The fading fix compensates the X4/X3 grayscale waveforms; other boards never get it.
   static bool fadingFixSupported() {
     const auto board = BoardConfig::ACTIVE.board;

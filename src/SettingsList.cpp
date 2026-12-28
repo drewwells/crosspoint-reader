@@ -205,6 +205,12 @@ void forEachBaseSetting(SettingVisitor visit, void* context) {
   emit(SettingInfo::Toggle(StrId::STR_PLUGIN_HUB, &CrossPointSettings::pluginHubPromptHidden, "pluginHubPromptHidden")
            .withWebHidden());
 
+#ifdef BOARD_HAS_PSRAM
+  // Only the Wi-Fi service of these boards reads it.
+  emit(SettingInfo::Toggle(StrId::STR_AUTO_JOIN_OPEN_WIFI, &CrossPointSettings::autoJoinOpenWifi, "autoJoinOpenWifi",
+                           StrId::STR_WIFI_NETWORKS));
+#endif
+
   // --- System ---
   emit(SettingInfo::Value(
       StrId::STR_TIME_TO_SLEEP, &CrossPointSettings::sleepTimeoutMinutes,

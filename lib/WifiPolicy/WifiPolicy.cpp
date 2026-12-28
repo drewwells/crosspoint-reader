@@ -1,6 +1,7 @@
 #include "WifiPolicy.h"
 
 #include <algorithm>
+#include <iterator>
 
 namespace wifipolicy {
 
@@ -55,14 +56,28 @@ const Network* Policy::find(const std::string& ssid) const {
 }
 
 void Policy::setSaved(const std::vector<Network>& networks, const std::string& lastSsid) {
-  const bool same = savedKnown_ && std::equal(networks.begin(), networks.end(), saved_.begin(), saved_.end(),
-                                              [](const Network& a, const Network& b) {
-                                                return a.ssid == b.ssid && a.password == b.password;
-                                              });
-  saved_ = networks;
+  allSaved_ = networks;
   lastSsid_ = lastSsid;
-  if (!same) savedChanged_ = savedKnown_;
+  applySaved();
   savedKnown_ = true;
+}
+
+void Policy::setAutoJoinOpen(const bool on) {
+  if (on == autoJoinOpen_) return;
+  autoJoinOpen_ = on;
+  applySaved();
+}
+
+void Policy::applySaved() {
+  std::vector<Network> usable;
+  usable.reserve(allSaved_.size());
+  std::copy_if(allSaved_.begin(), allSaved_.end(), std::back_inserter(usable),
+               [this](const Network& network) { return autoJoinOpen_ || !network.password.empty(); });
+  const bool same =
+      std::equal(usable.begin(), usable.end(), saved_.begin(), saved_.end(),
+                 [](const Network& a, const Network& b) { return a.ssid == b.ssid && a.password == b.password; });
+  if (!same && savedKnown_) savedChanged_ = true;
+  saved_ = std::move(usable);
 }
 
 void Policy::adopt(const std::string& ssid, const uint32_t nowMs) {
@@ -165,6 +180,13 @@ Action Policy::step(const Inputs& in, const uint32_t now) {
       if (!lost_) lostAt_ = now;
       lost_ = true;
       state_ = State::Connecting;
+    }
+    // Not one to join by itself: cancel at once whatever reconnect the driver has started.
+    if (lost_ && !mayRejoin()) {
+      phase_ = Phase::Rest;
+      lost_ = false;
+      ssid_.clear();
+      return Action{Op::Drop, {}};
     }
     if (wanted) {
       idle_ = false;

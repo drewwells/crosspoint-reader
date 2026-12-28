@@ -15,6 +15,7 @@ inline void join(const std::string& ssid, const std::string& password) {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(true, true);  // Abort any in-progress SDK auto-connect and clear NVS-saved SSID
   delay(100);
+  WiFi.setAutoReconnect(true);  // The service turns it off for links it must not rejoin
 
   // Scan all channels so networks with multiple APs use the strongest matching
   // BSSID instead of the first match found by the framework's default fast scan.

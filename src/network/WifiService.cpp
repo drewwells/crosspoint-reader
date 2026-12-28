@@ -17,6 +17,7 @@
 #include <mutex>
 #include <vector>
 
+#include "CrossPointSettings.h"
 #include "WifiCredentialStore.h"
 #include "activities/RenderLock.h"
 #include "network/WifiStation.h"
@@ -120,6 +121,7 @@ void poll(std::vector<wifipolicy::Seen>& seen, bool& scanning, bool& modemSleepD
 
   wifipolicy::Action action;
   bool restoreModemSleep = false;
+  bool rejoin = true;
   {
     std::lock_guard<std::mutex> lock(stateMutex);
     requests.fill(in);
@@ -130,6 +132,7 @@ void poll(std::vector<wifipolicy::Seen>& seen, bool& scanning, bool& modemSleepD
     in.preferOff = preferOff;
     action = policy.step(in, millis());
     publish();
+    rejoin = policy.mayRejoin();
     // Transfers turn modem sleep off; an unused link gets it back.
     if (requests.any()) {
       modemSleepDue = true;
@@ -141,6 +144,8 @@ void poll(std::vector<wifipolicy::Seen>& seen, bool& scanning, bool& modemSleepD
   if (action.op == wifipolicy::Op::Scan) scanning = true;
   if (action.op == wifipolicy::Op::Join || action.op == wifipolicy::Op::RadioOff) scanning = false;
   execute(action);
+  // The driver reconnects by itself unless told not to, also to a link a screen made.
+  if (linked && !rejoin) WiFi.setAutoReconnect(false);
   if (restoreModemSleep) WiFi.setSleep(true);
 }
 
@@ -307,6 +312,8 @@ void tick(const MainLoop& loop) {
   std::string network;
   {
     std::lock_guard<std::mutex> lock(stateMutex);
+    // The one place the setting reaches the service, for every automatic join.
+    policy.setAutoJoinOpen(SETTINGS.autoJoinOpenWifi != 0);
     needed = requests.any();
     checkBattery = requests.anyAutomatic();
     now = published;

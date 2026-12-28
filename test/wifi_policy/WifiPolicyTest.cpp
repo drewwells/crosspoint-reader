@@ -392,3 +392,82 @@ TEST(WifiRequests, AYieldKeepsTheRadioOffExceptAtSleep) {
   requests.unyield();
   EXPECT_FALSE(requests.mustBeOff(false));
 }
+
+TEST(WifiPolicyOpen, OffSkipsOpenNetworksEverywhere) {
+  Rig rig({{"cafe", ""}, {"home", "p1"}}, "cafe");  // the last used one is open
+  rig.ask();
+  expectJoin(rig.step(), "home");
+  EXPECT_EQ(rig.fails().op, Op::Scan);
+  EXPECT_EQ(rig.scanned({{"cafe", -30}, {"home", -80}}).op, Op::RadioOff);
+
+  Rig scan({{"cafe", ""}, {"home", "p1"}, {"work", "p2"}}, "cafe");
+  scan.in.background = true;
+  EXPECT_EQ(scan.step().op, Op::Scan);
+  expectJoin(scan.scanned({{"cafe", -30}, {"work", -80}}), "work");
+
+  Rig asleep({{"cafe", ""}, {"home", "p1"}, {"work", "p2"}}, "cafe");
+  asleep.in.sleeping = true;
+  asleep.in.sleep = true;
+  EXPECT_EQ(asleep.step().op, Op::Scan);
+  expectJoin(asleep.scanned({{"cafe", -30}, {"work", -80}}), "work");
+}
+
+TEST(WifiPolicyOpen, OffFailsWithoutScanningWhenOnlyOpenOnesAreSaved) {
+  Rig rig({{"cafe", ""}}, "cafe");
+  rig.ask();
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Failed);
+}
+
+TEST(WifiPolicyOpen, OnJoinsSavedOpenNetworksLikeTheOthers) {
+  Rig rig({{"cafe", ""}, {"home", "p1"}}, "cafe");
+  rig.policy.setAutoJoinOpen(true);
+  rig.ask();
+  expectJoin(rig.step(), "cafe");
+  rig.connects();
+  EXPECT_TRUE(rig.policy.mayRejoin());
+
+  Rig best({{"cafe", ""}, {"home", "p1"}, {"work", "p2"}}, "");
+  best.policy.setAutoJoinOpen(true);
+  best.ask();
+  best.step();
+  expectJoin(best.scanned({{"home", -80}, {"cafe", -30}, {"stranger", -20}}), "cafe");
+}
+
+TEST(WifiPolicyOpen, AHandPickedOpenLinkStaysUpAndIsNotRejoined) {
+  Rig rig({{"cafe", ""}, {"home", "p1"}}, "home");
+  rig.policy.adopt("cafe", rig.now);
+  rig.in.link = Link::Up;
+  rig.ask();
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Connected);
+  EXPECT_FALSE(rig.policy.mayRejoin());
+  rig.in.link = Link::Pending;
+  EXPECT_EQ(rig.step().op, Op::Drop);  // no grace for the driver to come back
+  expectJoin(rig.step(), "home");
+}
+
+TEST(WifiPolicyOpen, TurnedOffWhileConnectedKeepsTheLink) {
+  Rig rig({{"cafe", ""}}, "cafe");
+  rig.policy.setAutoJoinOpen(true);
+  rig.ask();
+  rig.step();
+  rig.connects();
+  rig.policy.setAutoJoinOpen(false);
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Connected);
+  EXPECT_FALSE(rig.policy.mayRejoin());
+  rig.in.link = Link::Pending;
+  EXPECT_EQ(rig.step().op, Op::Drop);
+  EXPECT_EQ(rig.step().op, Op::RadioOff);
+}
+
+TEST(WifiPolicyOpen, TurnedOffMidJoinAbandonsTheOpenNetwork) {
+  Rig rig({{"cafe", ""}, {"home", "p1"}}, "cafe");
+  rig.policy.setAutoJoinOpen(true);
+  rig.ask();
+  expectJoin(rig.step(), "cafe");
+  rig.policy.setAutoJoinOpen(false);
+  EXPECT_EQ(rig.step().op, Op::Drop);
+  expectJoin(rig.step(), "home");
+}

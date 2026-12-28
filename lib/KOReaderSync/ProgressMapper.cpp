@@ -766,6 +766,88 @@ bool streamSpine(const std::shared_ptr<Epub>& epub, int spineIndex, ParagraphStr
   const auto href = epub->getSpineItem(spineIndex).href;
   return !href.empty() && epub->readItemContentsToStream(href, s, 1024);
 }
+
+// Finds the visible-text offset an XPath points at, in result.spineIndex. Streams the spine
+// item; reads no section cache.
+void resolveContent(const std::shared_ptr<Epub>& epub, const std::string& xpath, CrossPointPosition& result) {
+  const int docFrag = parseIndex(xpath, "/body/DocFragment[");
+  const int xpathP = parseIndex(xpath, "/p[", true);
+  const int xpathChar = parseCharOffset(xpath);
+  const int xpathTextNode = parseTextNodeIndex(xpath);
+  const int xpathSpine = (docFrag >= 1) ? (docFrag - 1) : -1;
+  const int spineCount = epub->getSpineItemsCount();
+
+  XPathStep xpathSteps[MAX_XPATH_DEPTH];
+  const int xpathStepCount = parseXPathSteps(xpath, xpathSteps);
+  // Use ancestry mode whenever the XPath has a structured path (always more accurate than global counting).
+  const bool useAncestry = xpathStepCount > 0;
+  const bool useBodyText = !useAncestry && isBodyTextXPath(xpath);
+
+  if (useAncestry) {
+    const auto applyResolvedXPath = [&](const ParagraphStreamer& s) {
+      result.visibleTextOffset =
+          static_cast<uint32_t>(std::min<size_t>(s.getTargetVisChars(), static_cast<size_t>(UINT32_MAX)));
+      result.hasVisibleTextOffset = true;
+      const int pAtMatch = s.getParagraphAtMatch();
+      if (pAtMatch > 0) {
+        result.paragraphIndex = static_cast<uint16_t>(pAtMatch);
+        result.hasParagraphIndex = true;
+      }
+      if (xpathStepCount > 0 && strcasecmp(xpathSteps[xpathStepCount - 1].tag, "li") == 0) {
+        const int liAtMatch = s.getListItemAtMatch();
+        if (liAtMatch > 0) {
+          result.liIndex = static_cast<uint16_t>(liAtMatch);
+          result.hasLiIndex = true;
+        }
+      }
+      const char* anchorId = s.getCapturedAnchorId();
+      if (anchorId) {
+        strncpy(result.xpathAnchorId, anchorId, sizeof(result.xpathAnchorId) - 1);
+      }
+      LOG_DBG("PM", "XPath ancestry(%s[%d])/text()[%d]+%d -> %.1f%% (target=%zu total=%zu p~%d li~%d anchor=%s)",
+              xpathSteps[xpathStepCount - 1].tag, xpathSteps[xpathStepCount - 1].siblingIndex, xpathTextNode, xpathChar,
+              s.progress() * 100, s.getTargetVisChars(), s.getTotalVisChars(), pAtMatch,
+              result.hasLiIndex ? static_cast<int>(result.liIndex) : 0, anchorId ? anchorId : "none");
+    };
+
+    ParagraphStreamer strict(xpathSteps, xpathStepCount, xpathChar, xpathTextNode);
+    if (streamSpine(epub, result.spineIndex, strict) && strict.found()) {
+      applyResolvedXPath(strict);
+    } else {
+      // Some KOReader producers omit an unindexed wrapper from the ancestry
+      // (the compatibility case covered by PR #2777). Retry only after the
+      // structurally exact path fails, allowing the first step at any body depth.
+      ParagraphStreamer relaxed(xpathSteps, xpathStepCount, xpathChar, xpathTextNode, true);
+      if (streamSpine(epub, result.spineIndex, relaxed) && relaxed.found()) {
+        applyResolvedXPath(relaxed);
+      }
+    }
+  } else if (useBodyText) {
+    ParagraphStreamer s(true, xpathChar, xpathTextNode);
+    if (streamSpine(epub, result.spineIndex, s) && s.found()) {
+      result.visibleTextOffset =
+          static_cast<uint32_t>(std::min<size_t>(s.getTargetVisChars(), static_cast<size_t>(UINT32_MAX)));
+      result.hasVisibleTextOffset = true;
+      LOG_DBG("PM", "XPath body/text()[%d]+%d -> offset=%u", xpathTextNode, xpathChar, result.visibleTextOffset);
+    }
+  } else if (xpathP > 0) {
+    ParagraphStreamer s(xpathP, xpathChar, xpathTextNode);
+    if (streamSpine(epub, result.spineIndex, s) && s.found()) {
+      result.visibleTextOffset =
+          static_cast<uint32_t>(std::min<size_t>(s.getTargetVisChars(), static_cast<size_t>(UINT32_MAX)));
+      result.hasVisibleTextOffset = true;
+      LOG_DBG("PM", "XPath p[%d]/text()[%d]+%d -> %.1f%% (target=%zu total=%zu)", xpathP, xpathTextNode, xpathChar,
+              s.progress() * 100, s.getTargetVisChars(), s.getTotalVisChars());
+    }
+  }
+  if (!result.hasVisibleTextOffset && xpathSpine >= 0 && xpathSpine < spineCount && isChapterStartXPath(xpath)) {
+    // Only fall back to "chapter start" when no intra-chapter offset was resolved above --
+    // otherwise a resolved deep position (e.g. body/div[3]/text().0) would be clobbered to page 0.
+    result.visibleTextOffset = 0;
+    result.hasVisibleTextOffset = true;
+    LOG_DBG("PM", "Chapter-start XPath %s -> spine=%d page start", xpath.c_str(), result.spineIndex);
+  }
+}
 }  // namespace
 
 SavedProgressPosition ProgressMapper::toSavedProgress(const std::shared_ptr<Epub>& epub,
@@ -872,16 +954,11 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
   const size_t targetBytes = static_cast<size_t>(static_cast<float>(bookSize) * clampedPercentage);
 
   const int docFrag = parseIndex(koPos.xpath, "/body/DocFragment[");
-  const int xpathP = parseIndex(koPos.xpath, "/p[", true);
-  const int xpathChar = parseCharOffset(koPos.xpath);
-  const int xpathTextNode = parseTextNodeIndex(koPos.xpath);
   const int xpathSpine = (docFrag >= 1) ? (docFrag - 1) : -1;
 
   XPathStep xpathSteps[MAX_XPATH_DEPTH];
   const int xpathStepCount = parseXPathSteps(koPos.xpath, xpathSteps);
-  // Use ancestry mode whenever the XPath has a structured path (always more accurate than global counting).
   const bool useAncestry = xpathStepCount > 0;
-  const bool useBodyText = !useAncestry && isBodyTextXPath(koPos.xpath);
 
   if (xpathSpine >= 0 && xpathSpine < spineCount) {
     result.spineIndex = xpathSpine;
@@ -915,70 +992,7 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
   }
 
   float intra = 0.0f;
-  if (useAncestry) {
-    const auto applyResolvedXPath = [&](const ParagraphStreamer& s) {
-      result.visibleTextOffset =
-          static_cast<uint32_t>(std::min<size_t>(s.getTargetVisChars(), static_cast<size_t>(UINT32_MAX)));
-      result.hasVisibleTextOffset = true;
-      const int pAtMatch = s.getParagraphAtMatch();
-      if (pAtMatch > 0) {
-        result.paragraphIndex = static_cast<uint16_t>(pAtMatch);
-        result.hasParagraphIndex = true;
-      }
-      if (xpathStepCount > 0 && strcasecmp(xpathSteps[xpathStepCount - 1].tag, "li") == 0) {
-        const int liAtMatch = s.getListItemAtMatch();
-        if (liAtMatch > 0) {
-          result.liIndex = static_cast<uint16_t>(liAtMatch);
-          result.hasLiIndex = true;
-        }
-      }
-      const char* anchorId = s.getCapturedAnchorId();
-      if (anchorId) {
-        strncpy(result.xpathAnchorId, anchorId, sizeof(result.xpathAnchorId) - 1);
-      }
-      LOG_DBG("PM", "XPath ancestry(%s[%d])/text()[%d]+%d -> %.1f%% (target=%zu total=%zu p~%d li~%d anchor=%s)",
-              xpathSteps[xpathStepCount - 1].tag, xpathSteps[xpathStepCount - 1].siblingIndex, xpathTextNode, xpathChar,
-              s.progress() * 100, s.getTargetVisChars(), s.getTotalVisChars(), pAtMatch,
-              result.hasLiIndex ? static_cast<int>(result.liIndex) : 0, anchorId ? anchorId : "none");
-    };
-
-    ParagraphStreamer strict(xpathSteps, xpathStepCount, xpathChar, xpathTextNode);
-    if (streamSpine(epub, result.spineIndex, strict) && strict.found()) {
-      applyResolvedXPath(strict);
-    } else {
-      // Some KOReader producers omit an unindexed wrapper from the ancestry
-      // (the compatibility case covered by PR #2777). Retry only after the
-      // structurally exact path fails, allowing the first step at any body depth.
-      ParagraphStreamer relaxed(xpathSteps, xpathStepCount, xpathChar, xpathTextNode, true);
-      if (streamSpine(epub, result.spineIndex, relaxed) && relaxed.found()) {
-        applyResolvedXPath(relaxed);
-      }
-    }
-  } else if (useBodyText) {
-    ParagraphStreamer s(true, xpathChar, xpathTextNode);
-    if (streamSpine(epub, result.spineIndex, s) && s.found()) {
-      result.visibleTextOffset =
-          static_cast<uint32_t>(std::min<size_t>(s.getTargetVisChars(), static_cast<size_t>(UINT32_MAX)));
-      result.hasVisibleTextOffset = true;
-      LOG_DBG("PM", "XPath body/text()[%d]+%d -> offset=%u", xpathTextNode, xpathChar, result.visibleTextOffset);
-    }
-  } else if (xpathP > 0) {
-    ParagraphStreamer s(xpathP, xpathChar, xpathTextNode);
-    if (streamSpine(epub, result.spineIndex, s) && s.found()) {
-      result.visibleTextOffset =
-          static_cast<uint32_t>(std::min<size_t>(s.getTargetVisChars(), static_cast<size_t>(UINT32_MAX)));
-      result.hasVisibleTextOffset = true;
-      LOG_DBG("PM", "XPath p[%d]/text()[%d]+%d -> %.1f%% (target=%zu total=%zu)", xpathP, xpathTextNode, xpathChar,
-              s.progress() * 100, s.getTargetVisChars(), s.getTotalVisChars());
-    }
-  }
-  if (!result.hasVisibleTextOffset && xpathSpine >= 0 && xpathSpine < spineCount && isChapterStartXPath(koPos.xpath)) {
-    // Only fall back to "chapter start" when no intra-chapter offset was resolved above --
-    // otherwise a resolved deep position (e.g. body/div[3]/text().0) would be clobbered to page 0.
-    result.visibleTextOffset = 0;
-    result.hasVisibleTextOffset = true;
-    LOG_DBG("PM", "Chapter-start XPath %s -> spine=%d page start", koPos.xpath.c_str(), result.spineIndex);
-  }
+  resolveContent(epub, koPos.xpath, result);
   if (result.hasVisibleTextOffset) {
     Section tempSection(epub, result.spineIndex, renderer);
     const bool imageAnchor = useAncestry && (strcasecmp(xpathSteps[xpathStepCount - 1].tag, "img") == 0 ||
@@ -1059,6 +1073,18 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
         LOG_DBG("PM", "Paragraph %u not found in section LUT", result.paragraphIndex);
       }
     }
+  }
+  return result;
+}
+
+CrossPointPosition ProgressMapper::toContentPosition(const std::shared_ptr<Epub>& epub,
+                                                     const SavedProgressPosition& saved) {
+  CrossPointPosition result{};
+  const int docFrag = parseIndex(saved.xpath, "/body/DocFragment[");
+  if (docFrag >= 1 && docFrag <= epub->getSpineItemsCount()) {
+    result.spineIndex = docFrag - 1;
+    result.hasResolvedSpineIndex = true;
+    resolveContent(epub, saved.xpath, result);
   }
   return result;
 }

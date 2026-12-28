@@ -73,6 +73,14 @@ class ProgressMapper {
                                                             const KOReaderRichPosition& rich, GfxRenderer& renderer,
                                                             bool xpathAlreadyTried = false);
 
+ public:
+  /**
+   * The spine item and visible-text offset an XPath points at, without pagination: no page
+   * numbers, no section cache and no renderer. hasResolvedSpineIndex is false when the XPath
+   * names no spine item of this book.
+   */
+  static CrossPointPosition toContentPosition(const std::shared_ptr<Epub>& epub, const SavedProgressPosition& saved);
+
  private:
   /**
    * Generate a fallback XPath by streaming the spine item's XHTML and resolving

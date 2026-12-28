@@ -86,21 +86,25 @@ std::atomic<uint32_t> gotIpMs{0};
 
 // Marks: several tasks write, the main loop reads.
 portMUX_TYPE markLock = portMUX_INITIALIZER_UNLOCKED;
-Mark marks[MARKS];
 size_t markHead = 0;
 size_t markCount = 0;
 uint32_t marksDropped = 0;
 
 // Reports: the sampler writes, the main loop reads.
-Report reports[REPORTS];
 std::atomic<uint32_t> reportHead{0};
 std::atomic<uint32_t> reportTail{0};
 std::atomic<uint32_t> reportsDropped{0};
 
-// Sampler only.
-SizeTable sizeTable;
-Report working;
-Report deepest;
+// The buffers live in PSRAM, so that the probe takes as little as it can of the memory it measures.
+// Allocated once in begin(); null means the probe is off. working, deepest and sizeTable are the sampler's.
+struct Buffers {
+  Mark marks[MARKS];
+  Report reports[REPORTS];
+  Report working;
+  Report deepest;
+  SizeTable sizeTable;
+};
+Buffers* buffers = nullptr;
 
 portMUX_TYPE failLock = portMUX_INITIALIZER_UNLOCKED;
 DRAM_ATTR Failure firstFailure;
@@ -124,6 +128,7 @@ uint16_t stepMask() {
 }
 
 void addMark(const char* what, const char sign) {
+  if (!buffers) return;
   Mark mark;
   mark.ms = millis();
   mark.what = what;
@@ -135,7 +140,7 @@ void addMark(const char* what, const char sign) {
   mark.largest = heap_caps_get_largest_free_block(CAPS);
   portENTER_CRITICAL(&markLock);
   if (markCount < MARKS) {
-    marks[(markHead + markCount) % MARKS] = mark;
+    buffers->marks[(markHead + markCount) % MARKS] = mark;
     markCount++;
   } else {
     marksDropped++;
@@ -156,20 +161,20 @@ bool onBlock(walker_heap_into_t, walker_block_info_t block, void* context) {
     return false;
   }
   walk->blocks++;
-  addBlock(*walk->census, sizeTable, block.size, block.used);
+  addBlock(*walk->census, buffers->sizeTable, block.size, block.used);
   return true;
 }
 
 void takeCensus(Report& report) {
   report.census = {};
-  sizeTable = {};
+  buffers->sizeTable = {};
   Walk walk{&report.census, 0};
   report.ms = millis();
   report.freeBytes = freeNow();
   const int64_t start = esp_timer_get_time();
   heap_caps_walk(CAPS, onBlock, &walk);
   report.walkUs = static_cast<uint32_t>(esp_timer_get_time() - start);
-  finishCensus(report.census, sizeTable);
+  finishCensus(report.census, buffers->sizeTable);
 }
 
 void publish(const Report& report) {
@@ -178,11 +183,13 @@ void publish(const Report& report) {
     reportsDropped++;
     return;
   }
-  reports[tail % REPORTS] = report;
+  buffers->reports[tail % REPORTS] = report;
   reportTail.store(tail + 1);
 }
 
 void sampler(void*) {
+  Report& working = buffers->working;
+  Report& deepest = buffers->deepest;
   EpisodeTracker::Config config;
   config.threshold = CROSSPOINT_MEMPROBE_LOW;
   EpisodeTracker tracker(config);
@@ -428,13 +435,17 @@ void note(const char* what) { addMark(what, ' '); }
 
 void begin() {
   if (task) return;
+  buffers = static_cast<Buffers*>(heap_caps_calloc(1, sizeof(Buffers), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!buffers) {
+    LOG_ERR("PRB", "OOM: probe buffers (%u bytes PSRAM)", static_cast<unsigned>(sizeof(Buffers)));
+    return;
+  }
   heap_caps_register_failed_alloc_callback(onAllocFailed);
   WiFi.onEvent(onWifi);
   task = xTaskCreateStaticPinnedToCore(sampler, "memprobe", STACK_BYTES, nullptr, PRIORITY, taskStack, &taskBuffer, 1);
-  LOG_INF("PRB", "memory probe on: low mark %u, every %u ms, static %u bytes",
+  LOG_INF("PRB", "memory probe on: low mark %u, every %u ms, task %u bytes internal, buffers %u bytes PSRAM",
           static_cast<unsigned>(CROSSPOINT_MEMPROBE_LOW), static_cast<unsigned>(PERIOD_MS),
-          static_cast<unsigned>(sizeof(taskStack) + sizeof(taskBuffer) + sizeof(marks) + sizeof(reports) +
-                                sizeof(working) + sizeof(deepest) + sizeof(sizeTable)));
+          static_cast<unsigned>(sizeof(taskStack) + sizeof(taskBuffer)), static_cast<unsigned>(sizeof(Buffers)));
 }
 
 void poll() {
@@ -458,7 +469,7 @@ void poll() {
     portENTER_CRITICAL(&markLock);
     const bool have = markCount > 0;
     if (have) {
-      mark = marks[markHead];
+      mark = buffers->marks[markHead];
       markHead = (markHead + 1) % MARKS;
       markCount--;
     }
@@ -473,7 +484,7 @@ void poll() {
 
   uint32_t head = reportHead.load();
   while (head != reportTail.load()) {
-    printReport(reports[head % REPORTS]);
+    printReport(buffers->reports[head % REPORTS]);
     reportHead.store(++head);
   }
 }

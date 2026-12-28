@@ -235,6 +235,48 @@ TEST_F(StoreRecovery, AMoveThatCannotFinishMovesNothing) {
   EXPECT_FALSE(has(TO));
 }
 
+// A save cut in its first rename leaves the file and .bak on one chain, and a move takes both along. Nothing
+// may free it at the new path, a second cut during the move included.
+TEST_F(StoreRecovery, MovingAFileAfterACutRenameFreesNothing) {
+  constexpr char TO[] = "/.crosspoint/moved.json";
+  const auto cutSave = [] {
+    reboot();
+    card({{PATH, OLD}});
+    fakeSd::cutInside = 3;
+    EXPECT_THROW(save(2), fakeSd::PowerCut);
+    reboot();
+  };
+  const auto readAt = [](const char* path) {
+    JsonDocument doc;
+    return PersistableStoreBase::readDocFromFile(path, doc) ? doc["v"] | 0 : 0;
+  };
+  bool moved = false;
+  cutSave();
+  ASSERT_TRUE(PersistableStoreBase::moveDocFile(PATH, TO, moved));
+  const unsigned steps = fakeSd::mutation;
+  EXPECT_EQ(readAt(TO), 1);
+  writeOtherFiles();
+  EXPECT_EQ(readAt(TO), 1);
+
+  for (const bool inside : {false, true}) {
+    for (unsigned cut = 1; cut <= steps; ++cut) {
+      SCOPED_TRACE(std::to_string(cut) + (inside ? " inside" : " after"));
+      cutSave();
+      (inside ? fakeSd::cutInside : fakeSd::cutAfter) = cut;
+      try {
+        PersistableStoreBase::moveDocFile(PATH, TO, moved);
+      } catch (const fakeSd::PowerCut&) {
+      }
+      reboot();
+      // Wherever the file is now, loading it must not free it.
+      const char* at = has(TO) ? TO : PATH;
+      EXPECT_EQ(readAt(at), 1);
+      writeOtherFiles();
+      EXPECT_EQ(readAt(at), 1);
+    }
+  }
+}
+
 // A save of unchanged content cut before the backup goes: two real copies, and no .tmp.
 TEST_F(StoreRecovery, AnIdenticalBackupOfAFinishedSaveDoesNotBringADeletedFileBack) {
   card({{PATH, OLD}, {BAK, OLD}});

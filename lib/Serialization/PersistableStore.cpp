@@ -136,6 +136,8 @@ bool PersistableStoreBase::moveDocFile(const std::string& from, const std::strin
   const bool bak = Storage.exists(backup.c_str());
   if (!main && !bak) return true;
   if (Storage.exists(to.c_str()) || (bak && Storage.exists(newBackup.c_str()))) return false;
+  // The two may be on the same clusters after a cut rename, and the .tmp that says so stays behind.
+  if (main && bak) markRename(to.c_str());
   if (main && !Storage.rename(from.c_str(), to.c_str())) return false;
   if (bak && !Storage.rename(backup.c_str(), newBackup.c_str())) {
     if (main && !Storage.rename(to.c_str(), from.c_str())) LOG_ERR("PERSIST", "Failed to move %s back", to.c_str());

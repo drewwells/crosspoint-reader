@@ -32,6 +32,7 @@ target_include_directories(AutoSyncBookTest PRIVATE
   ${REPO_ROOT}/src
   ${REPO_ROOT}/lib/PlaceSync
   ${REPO_ROOT}/lib/WifiPolicy
+  ${REPO_ROOT}/lib/MemProbe
 )
 
 target_compile_definitions(AutoSyncBookTest PRIVATE BOARD_HAS_PSRAM)

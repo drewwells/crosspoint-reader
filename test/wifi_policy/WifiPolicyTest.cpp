@@ -1,0 +1,308 @@
+#include <gtest/gtest.h>
+
+#include "WifiPolicy.h"
+
+using namespace wifipolicy;
+
+namespace {
+
+struct Rig {
+  Policy policy;
+  Inputs in;
+  std::vector<Seen> seen;
+  uint32_t now = 1000;
+
+  explicit Rig(const std::vector<Network>& saved = {{"home", "p1"}, {"work", "p2"}, {"cafe", "p3"}},
+               const std::string& last = "home") {
+    policy.setSaved(saved, last);
+    in.mayStart = true;
+  }
+  void ask() {
+    in.user = true;
+    in.userRequests++;
+  }
+  Action step(const uint32_t after = 100) {
+    now += after;
+    return policy.step(in, now);
+  }
+  Action scanned(const std::vector<Seen>& found) {
+    seen = found;
+    in.scan = Scan::Done;
+    in.seen = &seen;
+    const Action action = step();
+    in.scan = Scan::Running;
+    in.seen = nullptr;
+    return action;
+  }
+  Action fails() {
+    in.link = Link::Failed;
+    const Action action = step();
+    in.link = Link::Pending;
+    return action;
+  }
+  Action connects() {
+    in.link = Link::Up;
+    return step();
+  }
+};
+
+void expectJoin(const Action& action, const char* ssid) {
+  ASSERT_EQ(action.op, Op::Join);
+  EXPECT_EQ(action.network.ssid, ssid);
+}
+
+}  // namespace
+
+TEST(WifiPolicy, StaysOffUntilAsked) {
+  Rig rig;
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Off);
+}
+
+TEST(WifiPolicy, JoinsLastUsedWithoutScanning) {
+  Rig rig;
+  rig.ask();
+  expectJoin(rig.step(), "home");
+  rig.connects();
+  EXPECT_EQ(rig.policy.state(), State::Connected);
+  EXPECT_EQ(rig.policy.ssid(), "home");
+}
+
+TEST(WifiPolicy, ThenVisibleSavedNetworksBySignal) {
+  Rig rig;
+  rig.ask();
+  rig.step();
+  EXPECT_EQ(rig.fails().op, Op::Scan);
+  expectJoin(rig.scanned({{"cafe", -80}, {"neighbour", -30}, {"work", -60}, {"home", -40}, {"cafe", -50}}), "cafe");
+  expectJoin(rig.fails(), "work");
+  EXPECT_EQ(rig.fails().op, Op::RadioOff);
+  EXPECT_EQ(rig.policy.state(), State::Failed);
+}
+
+TEST(WifiPolicy, FirstJoinGetsLongerTimeout) {
+  Rig rig;
+  rig.ask();
+  rig.step();
+  EXPECT_EQ(rig.step(FIRST_JOIN_TIMEOUT_MS - 200).op, Op::None);
+  EXPECT_EQ(rig.step(200).op, Op::Scan);
+  rig.scanned({{"work", -60}, {"cafe", -70}});
+  expectJoin(rig.step(NEXT_JOIN_TIMEOUT_MS), "cafe");
+}
+
+TEST(WifiPolicy, RetriesWithGrowingWaits) {
+  Rig rig({{"home", "p1"}});
+  rig.ask();
+  rig.step();
+  for (const uint32_t wait : {5000u, 15000u, 30000u, 60000u, 120000u, 300000u, 300000u}) {
+    EXPECT_EQ(rig.fails().op, Op::Scan);
+    EXPECT_EQ(rig.scanned({}).op, Op::RadioOff);
+    EXPECT_EQ(rig.step(wait - 200).op, Op::None);
+    EXPECT_EQ(rig.policy.state(), State::Failed);
+    expectJoin(rig.step(200), "home");
+  }
+}
+
+TEST(WifiPolicy, NewUserRequestRetriesAtOnce) {
+  Rig rig({{"home", "p1"}});
+  rig.ask();
+  rig.step();
+  rig.fails();
+  rig.scanned({});
+  rig.ask();
+  expectJoin(rig.step(), "home");
+}
+
+TEST(WifiPolicy, RetriesRefusedScanBeforeGivingUp) {
+  Rig rig({{"home", "p1"}, {"work", "p2"}}, "");
+  rig.ask();
+  EXPECT_EQ(rig.step().op, Op::Scan);
+  for (int i = 1; i < SCAN_TRIES; i++) {
+    rig.in.scan = Scan::Failed;
+    EXPECT_EQ(rig.step().op, Op::None);
+    EXPECT_EQ(rig.step(SCAN_RETRY_MS).op, Op::Scan);
+  }
+  EXPECT_EQ(rig.step().op, Op::RadioOff);
+  EXPECT_EQ(rig.policy.state(), State::Failed);
+}
+
+TEST(WifiPolicy, ReleaseCancelsJoin) {
+  Rig rig;
+  rig.ask();
+  rig.step();
+  rig.in.user = false;
+  EXPECT_EQ(rig.step().op, Op::RadioOff);
+  EXPECT_EQ(rig.policy.state(), State::Off);
+}
+
+TEST(WifiPolicy, TurnsOffAfterIdleTime) {
+  Rig rig;
+  rig.ask();
+  rig.step();
+  rig.connects();
+  rig.in.user = false;
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.step(IDLE_OFF_MS - 100).op, Op::None);
+  EXPECT_EQ(rig.step(100).op, Op::RadioOff);
+}
+
+TEST(WifiPolicy, ARequestRestartsTheIdleTime) {
+  Rig rig;
+  rig.ask();
+  rig.step();
+  rig.connects();
+  rig.in.user = false;
+  rig.step();
+  rig.step(IDLE_OFF_MS - 1000);
+  rig.ask();
+  rig.step();
+  rig.in.user = false;
+  rig.step();
+  EXPECT_EQ(rig.step(IDLE_OFF_MS - 100).op, Op::None);
+}
+
+TEST(WifiPolicy, GivesAnUnusedLinkToBluetoothAtOnce) {
+  Rig rig;
+  rig.ask();
+  rig.step();
+  rig.connects();
+  rig.in.preferOff = true;
+  EXPECT_EQ(rig.step().op, Op::None);  // still held
+  rig.in.user = false;
+  EXPECT_EQ(rig.step().op, Op::RadioOff);
+}
+
+TEST(WifiPolicy, WaitsWhileTheRadioIsTaken) {
+  Rig rig;
+  rig.in.blocked = true;
+  rig.in.background = true;
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Blocked);
+  rig.in.blocked = false;
+  rig.in.mayStart = false;
+  EXPECT_EQ(rig.step().op, Op::None);
+  rig.in.mayStart = true;
+  expectJoin(rig.step(), "home");
+}
+
+TEST(WifiPolicy, NoBackgroundJoinOnLowBattery) {
+  Rig rig;
+  rig.in.batteryLow = true;
+  rig.in.background = true;
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Blocked);
+  rig.ask();
+  expectJoin(rig.step(), "home");
+}
+
+TEST(WifiPolicy, RejoinsALostLinkAfterAGrace) {
+  Rig rig;
+  rig.ask();
+  rig.step();
+  rig.connects();
+  rig.in.link = Link::Pending;
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Connecting);
+  EXPECT_EQ(rig.step(LINK_LOST_MS).op, Op::Drop);
+  expectJoin(rig.step(), "home");
+}
+
+TEST(WifiPolicy, PasswordEditedMidJoinStartsOver) {
+  Rig rig({{"home", "old"}});
+  rig.ask();
+  rig.step();
+  rig.policy.setSaved({{"home", "new"}}, "home");
+  EXPECT_EQ(rig.step().op, Op::Drop);
+  const Action action = rig.step();
+  expectJoin(action, "home");
+  EXPECT_EQ(action.network.password, "new");
+}
+
+TEST(WifiPolicy, NetworkForgottenMidJoinIsDropped) {
+  Rig rig;
+  rig.ask();
+  rig.step();
+  rig.policy.setSaved({{"work", "p2"}}, "");
+  EXPECT_EQ(rig.step().op, Op::Drop);
+  expectJoin(rig.step(), "work");
+}
+
+TEST(WifiPolicy, ForgettingKeepsAnEstablishedLink) {
+  Rig rig;
+  rig.ask();
+  rig.step();
+  rig.connects();
+  rig.policy.setSaved({}, "");
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Connected);
+}
+
+TEST(WifiPolicy, NothingSavedFails) {
+  Rig rig({}, "");
+  rig.ask();
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Failed);
+}
+
+TEST(WifiPolicy, AdoptsALinkMadeElsewhereAndTurnsAnUnusedRadioOff) {
+  Rig rig;
+  rig.policy.adopt("typed", rig.now);
+  rig.in.link = Link::Up;
+  rig.ask();
+  EXPECT_EQ(rig.step().op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Connected);
+
+  Rig cancelled;
+  cancelled.policy.adopt("", cancelled.now);
+  EXPECT_EQ(cancelled.step().op, Op::RadioOff);
+}
+
+TEST(WifiPolicy, SleepScansFirstAndTriesTwoNetworksOnce) {
+  Rig rig;
+  rig.in.sleeping = true;
+  rig.in.sleep = true;
+  EXPECT_EQ(rig.step().op, Op::Scan);
+  expectJoin(rig.scanned({{"cafe", -40}, {"work", -50}, {"home", -90}}), "home");
+  expectJoin(rig.step(SLEEP_JOIN_TIMEOUT_MS), "cafe");
+  EXPECT_EQ(rig.step(SLEEP_JOIN_TIMEOUT_MS).op, Op::RadioOff);
+  EXPECT_EQ(rig.step(10 * 60 * 1000).op, Op::None);
+  EXPECT_EQ(rig.policy.state(), State::Failed);
+}
+
+TEST(WifiPolicy, SleepTriesAgainAfterAnEarlierFailure) {
+  Rig rig({{"home", "p1"}});
+  rig.ask();
+  rig.step();
+  rig.fails();
+  rig.scanned({});
+  rig.in.sleeping = true;
+  rig.in.sleep = true;
+  expectJoin(rig.step(), "home");
+}
+
+TEST(WifiPolicy, SleepIgnoresOtherRequestsAndKeepsTheLink) {
+  Rig off;
+  off.in.sleeping = true;
+  off.ask();
+  EXPECT_EQ(off.step().op, Op::None);
+
+  Rig linked;
+  linked.ask();
+  linked.step();
+  linked.connects();
+  linked.in.user = false;
+  linked.in.sleeping = true;
+  linked.in.preferOff = true;
+  EXPECT_EQ(linked.step(IDLE_OFF_MS * 2).op, Op::None);
+  EXPECT_EQ(linked.policy.state(), State::Connected);
+}
+
+TEST(WifiPolicy, SleepStartingMidJoinLetsItFinish) {
+  Rig rig;
+  rig.ask();
+  rig.step();
+  rig.in.sleeping = true;
+  EXPECT_EQ(rig.step().op, Op::None);
+  rig.in.sleep = true;
+  rig.connects();
+  EXPECT_EQ(rig.policy.state(), State::Connected);
+}

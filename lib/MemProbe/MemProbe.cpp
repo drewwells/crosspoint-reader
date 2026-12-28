@@ -35,7 +35,7 @@ constexpr UBaseType_t PRIORITY = 15;
 // Bounds the walk, which holds the heap lock with interrupts masked (watchdog: 300 ms).
 constexpr uint32_t MAX_WALK_BLOCKS = 6000;
 constexpr size_t MARKS = 64;
-// An episode makes up to four; the main loop can be busy for seconds.
+// An episode makes up to eight; the main loop can be busy for seconds.
 constexpr size_t REPORTS = 12;
 constexpr size_t BACKTRACE = 8;
 constexpr size_t ALLOCS = 24;
@@ -77,6 +77,7 @@ struct Report {
   uint16_t mask;  // Start: steps active then. End: every step seen during the episode.
   uint32_t ms;
   uint32_t freeBytes;
+  uint32_t largest;  // End only, read with freeBytes
   uint32_t walkUs;
   uint32_t maxGapMs;
   EpisodeTracker::Episode episode;
@@ -104,11 +105,13 @@ std::atomic<uint32_t> gotIpMs{0};
 std::atomic<uint32_t> windowGapMs{0};
 uint32_t regionLow = 0;  // main loop only
 
-// Written by any task that allocates, also with the flash cache off: internal RAM only.
+// The wrappers run from any task or interrupt, early in boot and with the flash cache off. So until
+// begin() sets allocsOn they only forward, and afterwards they touch internal RAM and IRAM or ROM code only.
 portMUX_TYPE allocLock = portMUX_INITIALIZER_UNLOCKED;
 DRAM_ATTR Alloc allocs[ALLOCS];
 DRAM_ATTR uint32_t allocSeq = 0;
 DRAM_ATTR volatile bool allocsOn = false;
+DRAM_ATTR bool recording = false;  // guarded by allocLock
 
 // Marks: several tasks write, the main loop reads.
 portMUX_TYPE markLock = portMUX_INITIALIZER_UNLOCKED;
@@ -122,12 +125,11 @@ std::atomic<uint32_t> reportTail{0};
 std::atomic<uint32_t> reportsDropped{0};
 
 // The buffers live in PSRAM, so that the probe takes as little as it can of the memory it measures.
-// Allocated once in begin(); null means the probe is off. working, deepest and sizeTable are the sampler's.
+// Allocated once in begin(); null means the probe is off. working and sizeTable are the sampler's.
 struct Buffers {
   Mark marks[MARKS];
   Report reports[REPORTS];
   Report working;
-  Report deepest;
   SizeTable sizeTable;
   // Main loop only: the calm census later ones are compared with.
   Census baseline;
@@ -228,12 +230,10 @@ void publish(const Report& report) {
 
 void sampler(void*) {
   Report& working = buffers->working;
-  Report& deepest = buffers->deepest;
   EpisodeTracker::Config config;
   config.threshold = CROSSPOINT_MEMPROBE_LOW;
   EpisodeTracker tracker(config);
   uint16_t episodeSteps = 0;
-  bool haveDeepest = false;
   bool bootBaseline = false;
   bool wifiBaseline = false;
   uint32_t lastMs = millis();
@@ -259,7 +259,6 @@ void sampler(void*) {
       case EpisodeTracker::Event::Started:
         episodeSteps = mask | entered;
         maxGap = 0;
-        haveDeepest = false;
         working = {};
         working.kind = Kind::Start;
         working.mask = mask;
@@ -276,20 +275,25 @@ void sampler(void*) {
         }
         break;
       case EpisodeTracker::Event::Deeper:
-        // Only the deepest one is printed, when the episode ends.
-        takeCensus(deepest);
-        deepest.kind = Kind::Deeper;
-        deepest.mask = stepMask();
-        deepest.episode = tracker.episode();
-        haveDeepest = true;
+        // Printed at once: a stop or a reflash may follow a drop closely.
+        working = {};
+        takeCensus(working);
+        working.kind = Kind::Deeper;
+        working.mask = stepMask();
+        working.episode = tracker.episode();
+        publish(working);
         break;
       case EpisodeTracker::Event::Ended:
-        if (haveDeepest) publish(deepest);
         working = {};
         working.kind = Kind::End;
         working.mask = episodeSteps;
         working.ms = now;
-        working.freeBytes = freeBytes;
+        {
+          multi_heap_info_t info;
+          heap_caps_get_info(&info, CAPS);
+          working.freeBytes = info.total_free_bytes;
+          working.largest = info.largest_free_block;
+        }
         working.maxGapMs = maxGap;
         working.episode = tracker.episode();
         publish(working);
@@ -325,6 +329,14 @@ void IRAM_ATTR backtrace(uint32_t* pc, const size_t count) {
 
 void IRAM_ATTR __attribute__((noinline)) recordAlloc(const void* ptr, const size_t size, const uint32_t caps) {
   if (!allocsOn || size < ALLOC_MIN || !ptr || !esp_ptr_internal(ptr)) return;
+  // Nothing below allocates. Should that ever change, the flag ends the recursion: the lock keeps the
+  // other core out and this core's interrupts off, so a set flag can only be our own call.
+  portENTER_CRITICAL_SAFE(&allocLock);
+  if (recording) {
+    portEXIT_CRITICAL_SAFE(&allocLock);
+    return;
+  }
+  recording = true;
   Alloc a{};
   a.ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
   a.size = size;
@@ -337,9 +349,9 @@ void IRAM_ATTR __attribute__((noinline)) recordAlloc(const void* ptr, const size
   static DRAM_ATTR const char BOOT[] = "boot";
   const char* name = xPortInIsrContext() ? ISR : current ? pcTaskGetName(current) : BOOT;
   for (size_t i = 0; i + 1 < TASK_NAME && name[i]; i++) a.task[i] = name[i];
-  portENTER_CRITICAL_SAFE(&allocLock);
   a.seq = ++allocSeq;
   allocs[(a.seq - 1) % ALLOCS] = a;
+  recording = false;
   portEXIT_CRITICAL_SAFE(&allocLock);
 }
 
@@ -505,17 +517,19 @@ void printReport(const Report& r) {
               static_cast<unsigned>(r.freeBytes), steps);
       break;
     case Kind::End:
-      LOG_INF("PRB", "ep %u end t=%u ms=%u low=%u at=+%u walks=%u gap=%ums seen=%s", static_cast<unsigned>(e.id),
-              static_cast<unsigned>(r.ms), static_cast<unsigned>(e.endMs - e.startMs), static_cast<unsigned>(e.lowest),
-              static_cast<unsigned>(e.lowestMs - e.startMs), static_cast<unsigned>(e.walks),
-              static_cast<unsigned>(r.maxGapMs), steps);
+      // The low is one sample; the largest block is not read at that moment, only at the end.
+      LOG_INF("PRB", "ep %u end t=%u ms=%u low=%u at=+%u walks=%u gap=%ums read-at-end free=%u big=%u seen=%s",
+              static_cast<unsigned>(e.id), static_cast<unsigned>(r.ms), static_cast<unsigned>(e.endMs - e.startMs),
+              static_cast<unsigned>(e.lowest), static_cast<unsigned>(e.lowestMs - e.startMs),
+              static_cast<unsigned>(e.walks), static_cast<unsigned>(r.maxGapMs), static_cast<unsigned>(r.freeBytes),
+              static_cast<unsigned>(r.largest), steps);
       printEpisodeAllocs(e);
       break;
     case Kind::First:
       printCensus("first", r);
       break;
     case Kind::Deeper:
-      printCensus("deepest", r);
+      printCensus("deeper", r);
       break;
     case Kind::BaselineBoot:
       printCensus("baseline-radio-off", r);
@@ -657,7 +671,7 @@ void logWindow() {
   size_t largest = 0;
   readInternal(freeBytes, largest);
   LOG_INF("MEM",
-          "Window low: %u bytes, region-min %u, now free %u big %u, sampler max gap %u ms, stack unused %u, "
+          "Window low: %u bytes, region-min %u, read-at-print free %u big %u, sampler max gap %u ms, stack unused %u, "
           "dropped %u/%u",
           static_cast<unsigned>(low == UINT32_MAX ? 0 : low), static_cast<unsigned>(regionLow),
           static_cast<unsigned>(freeBytes), static_cast<unsigned>(largest),

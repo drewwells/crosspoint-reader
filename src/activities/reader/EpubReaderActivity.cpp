@@ -15,6 +15,7 @@
 #include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <PersistableStore.h>
 #include <TrustedTime.h>
 #include <WiFi.h>
 #include <esp_system.h>
@@ -212,8 +213,7 @@ void moveFinishedBookToReadFolder(const std::string& srcPath, const std::string&
   // is not fatal: the book is already in place.
   const std::string oldBookmarkPath = BookmarkUtil::getBookmarkPath(srcPath);
   const std::string newBookmarkPath = BookmarkUtil::getBookmarkPath(dstPath);
-  if (Storage.exists(oldBookmarkPath.c_str()) &&
-      (Storage.exists(newBookmarkPath.c_str()) || !Storage.rename(oldBookmarkPath.c_str(), newBookmarkPath.c_str()))) {
+  if (bool moved; !PersistableStoreBase::moveDocFile(oldBookmarkPath, newBookmarkPath, moved)) {
     LOG_ERR("ERS", "Failed to move bookmarks %s -> %s (non-fatal)", oldBookmarkPath.c_str(), newBookmarkPath.c_str());
   }
 

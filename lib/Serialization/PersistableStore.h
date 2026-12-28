@@ -53,6 +53,11 @@ class PersistableStoreBase {
   // does not exist (expected on first boot); logs on read/parse failure.
   static bool readDocFromFile(const char* path, JsonDocument& doc);
 
+  // Moves a JSON file and the .bak a cut save may have left, which would otherwise be loaded for whatever
+  // later takes the old path. False, with nothing moved: the target is taken or a rename failed.
+  // `moved`: there was something to move.
+  static bool moveDocFile(const std::string& from, const std::string& to, bool& moved);
+
  protected:
   /**
    * Helper function for extracting an obfuscated password from a JSON value.

@@ -81,6 +81,23 @@ bool PersistableStoreBase::readDocFromFile(const char* path, JsonDocument& doc) 
   return true;
 }
 
+bool PersistableStoreBase::moveDocFile(const std::string& from, const std::string& to, bool& moved) {
+  moved = false;
+  const std::string backup = from + ".bak";
+  const std::string newBackup = to + ".bak";
+  const bool main = Storage.exists(from.c_str());
+  const bool bak = Storage.exists(backup.c_str());
+  if (!main && !bak) return true;
+  if (Storage.exists(to.c_str()) || (bak && Storage.exists(newBackup.c_str()))) return false;
+  if (main && !Storage.rename(from.c_str(), to.c_str())) return false;
+  if (bak && !Storage.rename(backup.c_str(), newBackup.c_str())) {
+    if (main && !Storage.rename(to.c_str(), from.c_str())) LOG_ERR("PERSIST", "Failed to move %s back", to.c_str());
+    return false;
+  }
+  moved = true;
+  return true;
+}
+
 std::string PersistableStoreBase::extractPassword(JsonVariantConst doc, bool& needsResave) {
   bool valid = false;
   return extractPassword(doc, needsResave, std::numeric_limits<size_t>::max(), valid);

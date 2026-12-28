@@ -196,6 +196,40 @@ TEST_F(StoreRecovery, LoadingAfterACutRenameFreesNothingTheStoreHolds) {
   }
 }
 
+// Bookmarks follow their book: nothing may stay at the old path for a later book to find.
+TEST_F(StoreRecovery, MovingAFileTakesItsBackupAlong) {
+  constexpr char TO[] = "/.crosspoint/moved.json";
+  constexpr char TO_BAK[] = "/.crosspoint/moved.json.bak";
+  for (const bool withMain : {false, true}) {
+    SCOPED_TRACE(withMain);
+    card({{BAK, OLD}});
+    if (withMain) put(PATH, OLD);
+    bool moved = false;
+    EXPECT_TRUE(PersistableStoreBase::moveDocFile(PATH, TO, moved));
+    EXPECT_TRUE(moved);
+    EXPECT_FALSE(has(PATH) || has(BAK));
+    EXPECT_EQ(load(), 0);  // the next book at the old path starts empty
+    EXPECT_EQ(get(withMain ? TO : TO_BAK), OLD);
+  }
+}
+
+TEST_F(StoreRecovery, AMoveThatCannotFinishMovesNothing) {
+  constexpr char TO[] = "/.crosspoint/moved.json";
+  bool moved = true;
+  card({});
+  EXPECT_TRUE(PersistableStoreBase::moveDocFile(PATH, TO, moved));
+  EXPECT_FALSE(moved);
+  card({{PATH, NEW}, {BAK, OLD}, {TO, OLD}});
+  EXPECT_FALSE(PersistableStoreBase::moveDocFile(PATH, TO, moved));
+  card({{PATH, NEW}, {BAK, OLD}});
+  fakeSd::renameFails = {BAK};
+  EXPECT_FALSE(PersistableStoreBase::moveDocFile(PATH, TO, moved));
+  EXPECT_FALSE(moved);
+  EXPECT_EQ(get(PATH), NEW);
+  EXPECT_EQ(get(BAK), OLD);
+  EXPECT_FALSE(has(TO));
+}
+
 TEST_F(StoreRecovery, ABackupThatCannotBeComparedIsKept) {
   card({{PATH, NEW}, {BAK, OLD}});
   fakeSd::readFails = {BAK};

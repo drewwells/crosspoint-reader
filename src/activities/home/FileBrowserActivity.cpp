@@ -6,6 +6,7 @@
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Memory.h>
+#include <PersistableStore.h>
 #include <Utf8.h>
 
 #include <algorithm>
@@ -58,6 +59,13 @@ bool moveStatePath(const std::string& oldPath, const std::string& newPath, bool&
 void rollBackStatePath(const std::string& oldPath, const std::string& newPath, const bool moved) {
   if (moved && !Storage.rename(newPath.c_str(), oldPath.c_str())) {
     LOG_ERR("FileBrowser", "Failed to roll back rename state: %s -> %s", newPath.c_str(), oldPath.c_str());
+  }
+}
+
+void rollBackBookmarks(const std::string& oldPath, const std::string& newPath, const bool moved) {
+  bool restored = false;
+  if (moved && !PersistableStoreBase::moveDocFile(newPath, oldPath, restored)) {
+    LOG_ERR("FileBrowser", "Failed to move bookmarks back: %s -> %s", newPath.c_str(), oldPath.c_str());
   }
 }
 }  // namespace
@@ -505,13 +513,14 @@ void FileBrowserActivity::renameSelectedFile(const std::string& oldPath, const s
   bool cacheMoved = false;
   bool bookmarksMoved = false;
   if (!moveStatePath(oldCachePath, newCachePath, cacheMoved)) return;
-  if (!moveStatePath(oldBookmarkPath, newBookmarkPath, bookmarksMoved)) {
+  if (hasBookmarks && !PersistableStoreBase::moveDocFile(oldBookmarkPath, newBookmarkPath, bookmarksMoved)) {
+    LOG_ERR("FileBrowser", "Failed to move bookmarks: %s -> %s", oldBookmarkPath.c_str(), newBookmarkPath.c_str());
     rollBackStatePath(oldCachePath, newCachePath, cacheMoved);
     return;
   }
   if (!ClippingStore::moveBook(oldPath, newPath)) {
     LOG_ERR("FileBrowser", "Failed to rename file: %s -> %s", oldPath.c_str(), newPath.c_str());
-    rollBackStatePath(oldBookmarkPath, newBookmarkPath, bookmarksMoved);
+    rollBackBookmarks(oldBookmarkPath, newBookmarkPath, bookmarksMoved);
     rollBackStatePath(oldCachePath, newCachePath, cacheMoved);
     return;
   }

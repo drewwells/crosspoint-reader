@@ -144,6 +144,7 @@ class DeviceIo final : public placesync::Io {
     std::lock_guard<std::mutex> card(cardMutex);
     if (cancelled()) return placesync::Reply::Cancelled;
     if (!Storage.exists(entry.path.c_str())) return placesync::Reply::Unreadable;
+    MEMPROBE(memprobe::note("sync-open-book");)
     // A closed book may have been replaced since its place was noted.
     const placesync::Reply same = sameFile(entry.path);
     if (same != placesync::Reply::Ok) return same;
@@ -154,6 +155,7 @@ class DeviceIo final : public placesync::Io {
     if (document.empty()) return placesync::Reply::Unreadable;
     this->document = document;
     tolerance = placesync::toleranceFor(epub->getBookSize());
+    MEMPROBE(memprobe::note("sync-book-open");)
     return placesync::Reply::Ok;
   }
 
@@ -315,6 +317,7 @@ void run(const Job& job) {
     std::lock_guard<std::mutex> card(cardMutex);
     if (!stopped.load()) writeStore();
   }
+  MEMPROBE(memprobe::note("sync-saved");)
   LOG_INF("PSY", "Sync done: result=%d, stack unused %u", static_cast<int>(outcome.kind),
           static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
 }

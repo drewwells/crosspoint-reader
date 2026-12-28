@@ -33,7 +33,8 @@ constexpr UBaseType_t PRIORITY = 15;
 // Bounds the walk, which holds the heap lock with interrupts masked (watchdog: 300 ms).
 constexpr uint32_t MAX_WALK_BLOCKS = 6000;
 constexpr size_t MARKS = 64;
-constexpr size_t REPORTS = 6;
+// An episode makes up to four; the main loop can be busy for seconds.
+constexpr size_t REPORTS = 12;
 constexpr size_t BACKTRACE = 8;
 constexpr uint32_t BASELINE_BOOT_MS = 30000;
 constexpr uint32_t BASELINE_WIFI_MS = 15000;
@@ -308,6 +309,7 @@ void onWifi(const arduino_event_id_t event, const arduino_event_info_t info) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
       gotIpMs.store(millis() | 1);
       clear(Step::Join);
+      clear(Step::Scan);
       note("wifi-got-ip");
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:

@@ -165,12 +165,6 @@ KOReaderSyncClient::Error KOReaderSyncClient::getProgress(const std::string& doc
 
   LOG_DBG("KOSync", "Get progress response: %d", httpCode);
 
-  if (tooLarge) {
-    LOG_ERR("KOSync", "Answer over %zu bytes", MAX_ANSWER);
-    http.end();
-    return SERVER_ERROR;
-  }
-
   if (httpCode <= 0) {
     http.end();
     return NETWORK_ERROR;
@@ -186,6 +180,12 @@ KOReaderSyncClient::Error KOReaderSyncClient::getProgress(const std::string& doc
   }
 
   if (httpCode >= 200 && httpCode < 300) {
+    // Only here: an error page of any size still says what its status says.
+    if (tooLarge) {
+      LOG_ERR("KOSync", "Answer over %zu bytes", MAX_ANSWER);
+      http.end();
+      return SERVER_ERROR;
+    }
     JsonDocument doc;
     const DeserializationError error = deserializeJson(doc, answer.c_str());
     http.end();

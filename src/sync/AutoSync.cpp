@@ -30,7 +30,7 @@ namespace {
 constexpr char STORE_PATH[] = "/.crosspoint/placesync.bin";
 constexpr char STORE_TMP_PATH[] = "/.crosspoint/placesync.bin.tmp";
 constexpr char STORE_BACKUP_PATH[] = "/.crosspoint/placesync.bin.bak";
-constexpr size_t STORE_CAP = 48 * 1024;
+constexpr size_t STORE_CAP = 64 * 1024;
 // The task runs the mapper and one TLS request; it exists only while there is work.
 constexpr uint32_t TASK_STACK = 16384;
 constexpr uint32_t ACCOUNT_CHECK_MS = 500;
@@ -76,8 +76,8 @@ void refreshAccount() {
   settings = std::move(key);
 }
 
-void save() {
-  std::lock_guard<std::mutex> card(cardMutex);
+// cardMutex held.
+void writeStore() {
   std::string data;
   {
     std::lock_guard<std::mutex> lock(stateMutex);
@@ -94,6 +94,11 @@ void save() {
     if (written) file.flush();
   }
   if (!written || !Storage.replaceFile(STORE_TMP_PATH, STORE_PATH)) LOG_ERR("PSY", "Could not save the sync records");
+}
+
+void save() {
+  std::lock_guard<std::mutex> card(cardMutex);
+  writeStore();
 }
 
 class DeviceIo final : public placesync::Io {
@@ -152,6 +157,19 @@ class DeviceIo final : public placesync::Io {
       position.visibleTextOffset = entry.current.offset;
       const SavedProgressPosition saved = ProgressMapper::toSavedProgress(epub, position);
       progress = syncEngine::localProgress(document, entry.path, epub.get(), position, saved);
+
+      // Noted on the card before it leaves: if the answer is never recorded, the next fetch
+      // still knows the server's place as ours.
+      placesync::Place place = entry.current;
+      place.pct = progress.percentage;
+      {
+        std::lock_guard<std::mutex> state(stateMutex);
+        placesync::Entry* live = store.find(job.path);
+        if (!live || live->syncs != job.snapshot.syncs) return placesync::Reply::Cancelled;
+        placesync::sending(*live, document, progress.progress, place);
+        dirty = true;
+      }
+      writeStore();
     }
     if (cancelled()) return placesync::Reply::Cancelled;
     const auto result = KOReaderSyncClient::updateProgress(progress);
@@ -160,6 +178,12 @@ class DeviceIo final : public placesync::Io {
     sent.place = entry.current;
     sent.place.pct = progress.percentage;
     return placesync::Reply::Ok;
+  }
+
+  void confirmed(const placesync::Remote& remote) override {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    placesync::Entry* live = store.find(job.path);
+    if (live && live->syncs == job.snapshot.syncs && placesync::confirmSent(*live, remote)) dirty = dirtyUrgent = true;
   }
 
   bool cancelled() override {
@@ -197,13 +221,10 @@ void finish(const Job& job, const placesync::Outcome& outcome, const bool bookEx
       gate.refused(job.settings);
       return;
     case Kind::Unreadable:
-      // A book that is there but will not load drops its pending place until the next turn.
-      if (bookExists) {
-        live->moved = false;
-      } else {
-        store.remove(job.path);
-      }
-      break;
+      // A book that is there but will not load keeps its pending place.
+      placesync::unreadable(store, openBook, job.path, bookExists);
+      dirty = dirtyUrgent = true;
+      return;
     case Kind::Follow:
     case Kind::Ask:
       gate.succeeded();
@@ -233,10 +254,15 @@ void run(const Job& job) {
   bool bookExists = true;
   if (outcome.kind == placesync::Outcome::Kind::Unreadable) {
     std::lock_guard<std::mutex> card(cardMutex);
-    bookExists = !stopped.load() && Storage.exists(job.path.c_str());
+    // Once stopped the card is not asked, and no record is dropped.
+    bookExists = stopped.load() || Storage.exists(job.path.c_str());
   }
   finish(job, outcome, bookExists);
-  if (!stopped.load()) save();
+  {
+    // Checked under the lock stop() waits on: no write starts after it.
+    std::lock_guard<std::mutex> card(cardMutex);
+    if (!stopped.load()) writeStore();
+  }
   LOG_INF("PSY", "Sync done: result=%d, stack unused %u", static_cast<int>(outcome.kind),
           static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
 }
@@ -347,7 +373,10 @@ void pageShown(const std::string& path, const placesync::Place& place, const uin
   const bool enabled = active();
   std::lock_guard<std::mutex> lock(stateMutex);
   if (openBook.path != path) return;
-  if (userMoved) openBook.movedAt = millis();
+  if (userMoved) {
+    openBook.movedAt = millis();
+    openBook.loadFailed = false;
+  }
   placesync::Entry* entry = enabled ? store.find(path) : nullptr;
   if (!entry) return;
   openBook.shown = true;
@@ -368,9 +397,8 @@ void bookClosed(const std::string& path) {
 
 void bookMoved(const std::string& from, const std::string& to) {
   std::lock_guard<std::mutex> lock(stateMutex);
-  store.rename(from, to);
   if (openBook.path == from) openBook.path = to;
-  dirty = dirtyUrgent = true;
+  if (store.rename(from, to)) dirty = dirtyUrgent = true;
 }
 
 bool takeServerPlace(const std::string& path, ServerPlace& out) {

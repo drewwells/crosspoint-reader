@@ -35,6 +35,12 @@ bool near(const Place& a, const Place& b, const Tolerance& tolerance) {
   return matches(a, b, tolerance) || matches(b, a, tolerance);
 }
 
+// The place is inside the page the reader shows.
+bool onPage(const Place& place, const Place& page) {
+  return place.hasOffset && page.hasOffset && place.spine == page.spine && place.offset >= page.offset &&
+         place.offset < page.end;
+}
+
 bool readerMoved(const Entry& entry, const Tolerance& tolerance) {
   if (!entry.hasPlace || samePage(entry.current, entry.local)) return false;
   // Without a turn, only a large difference counts: it was read without this sync running.
@@ -47,7 +53,8 @@ Verdict decide(const Entry& entry, const Remote* remote, const Tolerance& tolera
     if (!entry.hasPlace) return Verdict::Nothing;
     return !entry.synced || readerMoved(entry, tolerance) ? Verdict::Send : Verdict::Nothing;
   }
-  const bool agrees = entry.hasPlace && matches(remote->place, entry.current, tolerance);
+  const bool agrees =
+      entry.hasPlace && (matches(remote->place, entry.current, tolerance) || onPage(remote->place, entry.current));
   if (!entry.synced) {
     if (!entry.hasPlace) return Verdict::Follow;
     return agrees ? Verdict::Adopt : Verdict::Ask;
@@ -74,11 +81,31 @@ void shown(Entry& entry, const Place& place, const uint16_t page, const uint16_t
   }
 }
 
+void sending(Entry& entry, const std::string& document, const std::string& xpath, const Place& place) {
+  if (entry.document != document) {
+    entry.document = document;
+    entry.synced = false;
+  }
+  entry.sentXPath = xpath;
+  entry.sent = place;
+}
+
+bool confirmSent(Entry& entry, const Remote& remote) {
+  if (entry.sentXPath.empty() || remote.xpath != entry.sentXPath) return false;
+  entry.synced = true;
+  entry.local = entry.sent;
+  entry.remote = remote.place;
+  entry.remoteXPath = remote.xpath;
+  entry.sentXPath.clear();
+  return true;
+}
+
 void recordSync(Entry& entry, const Place& local, const Remote& remote) {
   entry.synced = true;
   entry.local = local;
   entry.remote = remote.place;
   entry.remoteXPath = remote.xpath;
+  entry.sentXPath.clear();
   entry.moved = false;
   entry.held = false;
   entry.syncs++;
@@ -99,6 +126,7 @@ bool mayUploadAtSleep(const Entry* entry, const Place& local, const Remote* remo
   if (!remote) return true;
   if (!entry) return near(remote->place, local, tolerance);
   Entry now = *entry;
+  confirmSent(now, *remote);
   now.current = local;
   now.hasPlace = true;
   return decide(now, remote, tolerance) == Verdict::Send;
@@ -121,6 +149,7 @@ Outcome sync(const Entry& snapshot, const bool open, Io& io) {
   if (document != out.entry.document) {
     out.entry.document = document;
     out.entry.synced = false;
+    out.entry.sentXPath.clear();
   }
   if (io.cancelled()) return fail(Reply::Cancelled);
   reply = io.fetch(document, out.remote);
@@ -128,6 +157,7 @@ Outcome sync(const Entry& snapshot, const bool open, Io& io) {
   if (io.cancelled()) return fail(Reply::Cancelled);
 
   const Remote* remote = reply == Reply::Ok ? &out.remote : nullptr;
+  if (remote && confirmSent(out.entry, *remote)) io.confirmed(*remote);
   switch (decide(out.entry, remote, tolerance)) {
     case Verdict::Nothing:
       // Back where it was: no longer pending.
@@ -175,6 +205,7 @@ bool apply(Entry& live, const Entry& snapshot, const Outcome& outcome) {
       live.remoteXPath = done.remoteXPath;
       live.moved = movedSince && !samePage(live.current, done.local);
       live.held = false;
+      live.sentXPath.clear();
       return true;
     case Outcome::Kind::Unchanged:
     case Outcome::Kind::Follow:
@@ -230,18 +261,57 @@ void Store::remove(const std::string& path) {
       entries_.end());
 }
 
-void Store::rename(const std::string& from, const std::string& to) {
-  if (to.empty() || to.size() > MAX_PATH || from == to) return;
-  if (!find(from)) return;
-  remove(to);
-  Entry* entry = find(from);
-  entry->path = to;
-  entry->syncs++;
+bool Store::rename(const std::string& from, const std::string& to) {
+  if (from.empty() || to.empty() || from == to) return false;
+  const std::string folder = from + "/";
+  std::vector<std::string> under;
+  for (const Entry& entry : entries_) {
+    if (entry.path == from || entry.path.compare(0, folder.size(), folder) == 0) under.push_back(entry.path);
+  }
+  bool renamed = false;
+  for (const std::string& path : under) {
+    const std::string next = to + path.substr(from.size());
+    if (next.size() > MAX_PATH) continue;
+    remove(next);
+    Entry* entry = find(path);
+    if (!entry) continue;
+    entry->path = next;
+    entry->syncs++;
+    renamed = true;
+  }
+  return renamed;
+}
+
+void unreadable(Store& store, OpenBook& open, const std::string& path, const bool fileExists) {
+  if (!fileExists) {
+    store.remove(path);
+    return;
+  }
+  if (open.path == path) {
+    open.loadFailed = true;
+    open.fetchDue = false;
+  } else if (Entry* entry = store.find(path)) {
+    entry->held = true;
+  }
+}
+
+bool PromptGate::poll(const uint32_t nowMs, const bool visible, const bool quiet) {
+  if (!visible) {
+    reset();
+    return false;
+  }
+  if (!seen_) {
+    seen_ = true;
+    seenAt_ = nowMs;
+  }
+  if (armed_) return true;
+  armed_ = quiet && nowMs - seenAt_ >= PROMPT_SETTLE_MS;
+  return false;
 }
 
 // File: magic, entry count, entries, FNV-1a of everything before it. Little endian.
 namespace {
-constexpr char MAGIC[4] = {'P', 'S', 'Y', '1'};
+constexpr char MAGIC[4] = {'P', 'S', 'Y', '2'};
 
 uint32_t checksum(const char* data, const size_t size) {
   uint32_t hash = 2166136261u;
@@ -264,6 +334,7 @@ void putPlace(std::string& out, const Place& place) {
   uint32_t bits;
   std::memcpy(&bits, &place.pct, sizeof(bits));
   put(out, bits, 4);
+  put(out, place.end, 4);
 }
 
 struct Reader {
@@ -297,6 +368,7 @@ struct Reader {
     place.hasOffset = get(1) != 0;
     const uint32_t bits = get(4);
     std::memcpy(&place.pct, &bits, sizeof(bits));
+    place.end = get(4);
     if (!(place.pct >= 0.0f && place.pct <= 1.0f)) ok = false;
     return place;
   }
@@ -315,6 +387,8 @@ std::string Store::encode() const {
     putPlace(out, e.local);
     putPlace(out, e.remote);
     putPlace(out, e.current);
+    putText(out, e.sentXPath, MAX_TEXT);
+    putPlace(out, e.sent);
     put(out, e.page, 2);
     put(out, e.pages, 2);
     put(out, e.used, 4);
@@ -348,6 +422,8 @@ bool Store::decode(const std::string& data) {
     e.local = in.place();
     e.remote = in.place();
     e.current = in.place();
+    e.sentXPath = in.text(MAX_TEXT);
+    e.sent = in.place();
     e.page = static_cast<uint16_t>(in.get(2));
     e.pages = static_cast<uint16_t>(in.get(2));
     e.used = in.get(4);
@@ -381,7 +457,7 @@ void Gate::refused(const std::string& settings) { refusedSettings_ = settings; }
 std::string nextDue(const Store& store, const std::string& account, const OpenBook& open, const uint32_t nowMs) {
   for (const Entry& entry : store.entries()) {
     if (entry.path != open.path || entry.account != account) continue;
-    if (!open.shown || open.offering) break;
+    if (!open.shown || open.offering || open.loadFailed) break;
     if (open.fetchDue || (entry.moved && nowMs - open.movedAt >= PAUSE_MS)) return entry.path;
   }
   for (const Entry& entry : store.entries()) {

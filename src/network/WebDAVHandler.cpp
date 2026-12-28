@@ -8,6 +8,7 @@
 
 #include "ClippingStore.h"
 #include "ProtectedPaths.h"
+#include "sync/AutoSync.h"
 #include "util/BookCacheUtils.h"
 #include "util/TaskWatchdog.h"
 
@@ -568,6 +569,7 @@ void WebDAVHandler::handleMove(WebServer& s) {
   const bool success = ClippingStore::moveBook(srcPath.c_str(), dstPath.c_str());
 
   if (success) {
+    autosync::bookMoved(srcPath.c_str(), dstPath.c_str());
     if (!dstExists) sleepImageChanged(dstPath.c_str());
     s.send(dstExists ? 204 : 201);
   } else {

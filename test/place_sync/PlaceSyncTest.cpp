@@ -28,6 +28,8 @@ struct Server {
   std::map<std::string, Remote> places;
   int sends = 0;
   Reply trouble = Reply::Ok;
+  bool loseAnswer = false;  // takes the upload, then the reader never hears of it
+  bool dropUpload = false;  // the upload never gets there
   void set(const uint32_t position) { places["doc"] = remoteAt(position); }
   uint32_t position() { return positionOf(places.at("doc").place); }
 };
@@ -117,11 +119,14 @@ struct Device : Io {
     return Reply::Ok;
   }
   Reply send(const Entry& entry, Remote& sent) override {
+    sending(this->entry(), "doc", xpathOf(entry.current), entry.current);
+    if (server.dropUpload) return Reply::Retry;
     sent = Remote{xpathOf(entry.current), entry.current};
     server.places["doc"] = sent;
     server.sends++;
-    return Reply::Ok;
+    return server.loseAnswer ? Reply::Retry : Reply::Ok;
   }
+  void confirmed(const Remote& remote) override { confirmSent(entry(), remote); }
   bool cancelled() override { return stopping; }
 };
 
@@ -535,4 +540,138 @@ TEST(PlaceSync, RenamedBookKeepsItsRecord) {
   ASSERT_NE(store.find("/Read/a"), nullptr);
   EXPECT_TRUE(store.find("/Read/a")->synced);
   EXPECT_EQ(store.find("/a"), nullptr);
+}
+
+TEST(PlaceSync, UploadWithALostRecordIsNotAskedAbout) {
+  Server server;
+  Device device(server);
+  settle(device, 9000);
+  server.loseAnswer = true;
+  device.turnTo(12000);
+  device.pause();
+  EXPECT_EQ(device.run(), Outcome::Kind::Retry);
+  device.turnTo(30000);  // read on, far past what was sent
+  device.restart();      // the note survives on the card
+  server.loseAnswer = false;
+  device.open(30000);
+  const Remote there = server.places.at("doc");
+  EXPECT_TRUE(mayUploadAtSleep(&device.entry(), at(30000), &there, toleranceFor(BOOK)));
+  EXPECT_EQ(device.run(), Outcome::Kind::Recorded);
+  EXPECT_EQ(server.position(), 30000u);
+}
+
+TEST(PlaceSync, AnUploadConfirmedLateIsKeptWhenTheNextOneNeverArrives) {
+  Server server;
+  Device device(server);
+  settle(device, 9000);
+  server.loseAnswer = true;
+  device.turnTo(12000);
+  device.pause();
+  device.run();
+  server.loseAnswer = false;
+  server.dropUpload = true;  // the next round sees 12000, then its own upload is lost on the way
+  device.turnTo(30000);
+  device.pause();
+  EXPECT_EQ(device.run(), Outcome::Kind::Retry);
+  server.dropUpload = false;
+  EXPECT_EQ(device.run(), Outcome::Kind::Recorded);
+  EXPECT_EQ(server.position(), 30000u);
+}
+
+TEST(PlaceSync, AFirstUploadWithALostAnswerIsNotAskedAbout) {
+  Server server;
+  Device device(server);
+  server.loseAnswer = true;
+  device.open(9000);
+  EXPECT_EQ(device.run(), Outcome::Kind::Retry);
+  device.turnTo(20000);
+  server.loseAnswer = false;
+  EXPECT_EQ(device.run(), Outcome::Kind::Recorded);
+  EXPECT_EQ(server.position(), 20000u);
+}
+
+TEST(PlaceSync, AMoveByAnotherDeviceAfterALostAnswerStillCounts) {
+  Server server;
+  Device device(server);
+  settle(device, 9000);
+  server.loseAnswer = true;
+  device.turnTo(12000);
+  device.pause();
+  device.run();
+  server.set(60000);
+  server.loseAnswer = false;
+  EXPECT_EQ(device.run(), Outcome::Kind::Ask);
+}
+
+TEST(PlaceSync, FirstSyncDoesNotAskAboutTheShownPage) {
+  Entry entry;
+  entry.hasPlace = true;
+  entry.current = at(9000);
+  entry.current.end = 9000 + PAGE;
+  const Tolerance tolerance = toleranceFor(BOOK);
+  Remote remote = remoteAt(9000 + PAGE - 1);  // further down the page than the tolerance reaches
+  EXPECT_EQ(decide(entry, &remote, tolerance), Verdict::Adopt);
+  remote = remoteAt(9000 + PAGE);  // the next page
+  EXPECT_EQ(decide(entry, &remote, tolerance), Verdict::Ask);
+  entry.current.end = 0;  // not known
+  remote = remoteAt(9000 + PAGE - 1);
+  EXPECT_EQ(decide(entry, &remote, tolerance), Verdict::Ask);
+  entry.current.end = UINT32_MAX;  // the chapter's last page
+  EXPECT_EQ(decide(entry, &remote, tolerance), Verdict::Adopt);
+}
+
+TEST(PlaceSync, ABookThatWillNotLoadKeepsItsPendingPlace) {
+  Store store;
+  OpenBook open;
+  store.use("/closed", "me")->moved = true;
+  unreadable(store, open, "/closed", true);
+  ASSERT_NE(store.find("/closed"), nullptr);
+  EXPECT_TRUE(store.find("/closed")->moved);
+  EXPECT_TRUE(nextDue(store, "me", open, 0).empty());  // waits until it is opened
+
+  store.use("/open", "me")->moved = true;
+  open.path = "/open";
+  open.shown = true;
+  open.fetchDue = true;
+  unreadable(store, open, "/open", true);
+  EXPECT_TRUE(store.find("/open")->moved);
+  EXPECT_TRUE(nextDue(store, "me", open, PAUSE_MS).empty());
+
+  unreadable(store, open, "/closed", false);
+  EXPECT_EQ(store.find("/closed"), nullptr);
+}
+
+TEST(PlaceSync, ARenamedFolderKeepsItsBooksRecords) {
+  Store store;
+  store.use("/shelf/a", "me")->moved = true;
+  store.use("/shelf/sub/b", "me");
+  store.use("/shelfish", "me");
+  EXPECT_TRUE(store.rename("/shelf", "/done"));
+  ASSERT_NE(store.find("/done/a"), nullptr);
+  EXPECT_TRUE(store.find("/done/a")->moved);
+  EXPECT_NE(store.find("/done/sub/b"), nullptr);
+  EXPECT_NE(store.find("/shelfish"), nullptr);
+  EXPECT_FALSE(store.rename("/nothing", "/x"));
+}
+
+TEST(PlaceSync, OnlyInputBegunOnAPaintedPromptAnswersIt) {
+  PromptGate gate;
+  // Not painted: never armed.
+  EXPECT_FALSE(gate.poll(0, false, true));
+  EXPECT_FALSE(gate.poll(5000, false, true));
+  // Painted, with a key already held: its release must not count.
+  EXPECT_FALSE(gate.poll(10000, true, false));
+  EXPECT_FALSE(gate.poll(10000 + PROMPT_SETTLE_MS, true, false));
+  EXPECT_FALSE(gate.armed());
+  // The first quiet pass arms; it cannot answer itself.
+  EXPECT_FALSE(gate.poll(12000, true, true));
+  EXPECT_TRUE(gate.armed());
+  EXPECT_TRUE(gate.poll(12010, true, false));
+  // Covered and painted again: starts over, and does not arm before it has settled.
+  gate.reset();
+  EXPECT_FALSE(gate.poll(20000, true, true));
+  EXPECT_FALSE(gate.poll(20000 + PROMPT_SETTLE_MS - 1, true, true));
+  EXPECT_FALSE(gate.armed());
+  EXPECT_FALSE(gate.poll(20000 + PROMPT_SETTLE_MS, true, true));
+  EXPECT_TRUE(gate.armed());
 }

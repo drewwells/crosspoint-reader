@@ -14,6 +14,8 @@ struct Place {
   uint32_t offset = 0;  // visible characters into the spine item, when hasOffset
   bool hasOffset = false;
   float pct = 0.0f;  // of the book, 0..1
+  // For a page on screen: the offset the next page starts at. 0: not known.
+  uint32_t end = 0;
 };
 
 // How far apart two places may be and still be the same one. A server that keeps places by
@@ -54,6 +56,11 @@ struct Entry {
   uint16_t page = 0;
   uint16_t pages = 0;
 
+  // The last upload, noted before it leaves: the server may take it and the answer be lost
+  // (sleep, power cut). Cleared by the next record.
+  std::string sentXPath;
+  Place sent;
+
   uint32_t used = 0;  // order of use, for eviction
 
   // Not stored: tell a finishing sync what happened while it ran.
@@ -73,6 +80,10 @@ Verdict decide(const Entry& entry, const Remote* remote, const Tolerance& tolera
 
 // The reader shows a page.
 void shown(Entry& entry, const Place& place, uint16_t page, uint16_t pages, bool userMoved, bool hadPlace);
+// The reader is about to upload `place`.
+void sending(Entry& entry, const std::string& document, const std::string& xpath, const Place& place);
+// The server holds the noted upload: make that the record. False: it holds something else.
+bool confirmSent(Entry& entry, const Remote& remote);
 // Both sides now hold these places.
 void recordSync(Entry& entry, const Place& local, const Remote& remote);
 // The reader went to the server's place.
@@ -100,6 +111,8 @@ class Io {
   virtual Reply fetch(const std::string& document, Remote& remote) = 0;
   // Uploads entry.current. `sent` is what the server now holds.
   virtual Reply send(const Entry& entry, Remote& sent) = 0;
+  // The server holds an upload whose answer never came: record it in the live entry.
+  virtual void confirmed(const Remote& remote) = 0;
   // The record was changed elsewhere, or everything is stopping.
   virtual bool cancelled() = 0;
 };
@@ -136,7 +149,8 @@ class Store {
   // The entry for this book and account, made or reset as needed; null for an unusable path.
   Entry* use(const std::string& path, const std::string& account);
   void remove(const std::string& path);
-  void rename(const std::string& from, const std::string& to);
+  // A book, or a folder with books in it. False: no record was under `from`.
+  bool rename(const std::string& from, const std::string& to);
   const std::vector<Entry>& entries() const { return entries_; }
 
   std::string encode() const;
@@ -165,6 +179,23 @@ class Gate {
 
 constexpr uint32_t PAUSE_MS = 20000;  // without a page turn before the place is sent
 constexpr uint32_t BACKOFF_MS[] = {30000, 60000, 120000, 300000, 600000, 1800000};
+// Longer than a tap takes to be recognized after its key is let go.
+constexpr uint32_t PROMPT_SETTLE_MS = 750;
+
+// Whether input may answer the sync prompt: only input that began with the prompt on screen.
+class PromptGate {
+ public:
+  // Once per input pass. `quiet`: nothing is held and this pass brings no input or queued turn.
+  // True from the pass after the first quiet one, once the prompt has settled.
+  bool poll(uint32_t nowMs, bool visible, bool quiet);
+  bool armed() const { return armed_; }
+  void reset() { seen_ = armed_ = false; }
+
+ private:
+  bool seen_ = false;
+  bool armed_ = false;
+  uint32_t seenAt_ = 0;
+};
 
 struct OpenBook {
   std::string path;    // empty without one
@@ -172,7 +203,10 @@ struct OpenBook {
   bool fetchDue = false;
   bool offering = false;  // the user has not answered yet
   uint32_t movedAt = 0;
+  bool loadFailed = false;  // the sync could not load it: wait for the next turn
 };
+// The sync could not load a book. A record goes only with its file.
+void unreadable(Store& store, OpenBook& open, const std::string& path, bool fileExists);
 // The book to sync now: the open one first, then pending closed ones. Empty: none.
 std::string nextDue(const Store& store, const std::string& account, const OpenBook& open, uint32_t nowMs);
 

@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <HalStorage.h>
+#include <KOReaderCredentialStore.h>
 #include <freertos/task.h>
 #include <gtest/gtest.h>
 
@@ -131,6 +132,20 @@ TEST_F(AutoSyncSave, AnUrgentChangeDoesNotSitOutALongBackoff) {
   run(5000);
   EXPECT_EQ(fakeCard::attempts, 7u);
   EXPECT_EQ(savedPage(), 5);
+}
+
+TEST_F(AutoSyncSave, ASaveThatFailsWhileAPassIsUnderWayIsNotRetriedInThatPass) {
+  turnTo(6);
+  fakeCard::replaceFails = true;
+  // As the sync task would, after the pass has begun: the failure is stamped later than the pass.
+  duringAccountCheck = [] {
+    fakeMillis += 1;
+    placesync::Place place;
+    autosync::recordSynced(BOOK, "doc", place, {"there", place});
+  };
+  fakeMillis += 1000;
+  autosync::tick(false);
+  EXPECT_EQ(fakeCard::attempts, 1u);
 }
 
 TEST_F(AutoSyncSave, AChangeMadeDuringAFailingOrWorkingWriteIsNotLost) {

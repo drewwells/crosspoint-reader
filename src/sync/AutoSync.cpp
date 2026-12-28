@@ -361,13 +361,14 @@ bool active() { return KOREADER_STORE.hasCredentials() && KOREADER_STORE.getAuto
 
 void tick(const bool bluetoothFirst) {
   if (stopped.load()) return;
-  const uint32_t now = millis();
   static uint32_t accountCheckedAt = 0;
-  if (now - accountCheckedAt >= ACCOUNT_CHECK_MS) {
-    accountCheckedAt = now;
+  if (millis() - accountCheckedAt >= ACCOUNT_CHECK_MS) {
+    accountCheckedAt = millis();
     refreshAccount();
   }
   if (running.load()) return;
+  // Read after the task is seen gone: a failure it stamped is never later than this.
+  const uint32_t now = millis();
 
   const bool enabled = active();
   auto job = std::unique_ptr<Job>();

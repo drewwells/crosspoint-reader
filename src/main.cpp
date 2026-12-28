@@ -730,6 +730,14 @@ void setupDisplayAndFonts(bool seamless = false) {
 void setup() {
   BoardConfig::holdPowerRails();
 
+#ifdef BOARD_HAS_PSRAM
+  // The core leaves allocations up to 4 KB in internal RAM. Buffers the size of Wi-Fi receive buffers fall under
+  // that limit, and a burst of them can nearly empty internal RAM, so send anything above 1.5 KB to PSRAM
+  // first. Only once PSRAM is in the heap: without it the allocator is left as the core set it.
+  constexpr size_t INTERNAL_ALLOC_LIMIT = 1536;
+  if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) heap_caps_malloc_extmem_enable(INTERNAL_ALLOC_LIMIT);
+#endif
+
 #ifdef ENABLE_SERIAL_LOG
 #ifdef CROSSPOINT_WAIT_FOR_USB_SERIAL
   // Development builds preserve reliable early CDC logs; release builds let

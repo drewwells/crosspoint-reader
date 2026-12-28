@@ -47,6 +47,8 @@ inline std::string get(const std::string& name) {
   const int chain = names.at(name);
   return chain == 0 ? std::string() : chains[chain];
 }
+// Freed through another name: SdFat fails to free it a second time, and the name stays.
+inline bool dangles(const std::string& name) { return has(name) && names[name] != 0 && !used.count(names[name]); }
 inline void release(const std::string& name) {
   used.erase(names[name]);
   names[name] = 0;
@@ -125,6 +127,7 @@ class FsVolume {
   void end() {}
   FsFile open(const char* path, oflag_t flags = O_RDONLY) {
     if (flags & O_TRUNC) {
+      if (fakeSd::dangles(path)) return FsFile();
       ++fakeSd::mutation;
       fakeSd::put(path, "");
       fakeSd::afterMutation();
@@ -135,7 +138,7 @@ class FsVolume {
   bool mkdir(const char*, bool = true) { return true; }
   bool rmdir(const char*) { return true; }
   bool remove(const char* path) {
-    if (!fakeSd::has(path)) return false;
+    if (!fakeSd::has(path) || fakeSd::dangles(path)) return false;
     ++fakeSd::mutation;
     fakeSd::release(path);
     fakeSd::names.erase(path);

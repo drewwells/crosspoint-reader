@@ -7,6 +7,7 @@ set(SD_CARD_DIR ${REPO_ROOT}/freeink-sdk/libs/hardware/SDCardManager)
 
 add_executable(StoreRecoveryTest
   StoreRecoveryTest.cpp
+  ${REPO_ROOT}/lib/Serialization/CutRename.cpp
   ${REPO_ROOT}/lib/Serialization/PersistableStore.cpp
   ${REPO_ROOT}/src/util/BookmarkFile.cpp
   ${REPO_ROOT}/src/util/BookmarkUtil.cpp

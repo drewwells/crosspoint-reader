@@ -57,9 +57,8 @@ class PersistableStoreBase {
   // holds is not the file's.
   static bool canReplace(const char* path);
 
-  // Moves a JSON file and the .bak a cut save may have left, which would otherwise be loaded for whatever
-  // later takes the old path. False, with nothing moved: the target is taken or a rename failed.
-  // `moved`: there was something to move.
+  // Moves a JSON file, with what only its .bak still holds. False, with nothing moved: the target is taken,
+  // or the card did not allow it. `moved`: there was something to move.
   static bool moveDocFile(const std::string& from, const std::string& to, bool& moved);
 
  protected:

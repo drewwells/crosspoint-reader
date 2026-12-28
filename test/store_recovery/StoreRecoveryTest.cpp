@@ -182,8 +182,8 @@ TEST_F(StoreRecovery, LoadingAfterACutRenameFreesNothingTheStoreHolds) {
     bool duringSave;
   };
   for (const Case& c :
-       {Case{"save: file to backup", OLD, nullptr, 3, true}, Case{"recovery: backup to file", nullptr, OLD, 2, false},
-        Case{"recovery over a damaged file", "{", OLD, 3, false}}) {
+       {Case{"save: file to backup", OLD, nullptr, 3, true}, Case{"recovery: backup to file", nullptr, OLD, 1, false},
+        Case{"recovery over a damaged file", "{", OLD, 2, false}}) {
     SCOPED_TRACE(c.name);
     reboot();
     card({});
@@ -203,23 +203,6 @@ TEST_F(StoreRecovery, LoadingAfterACutRenameFreesNothingTheStoreHolds) {
   }
 }
 
-// Cut in its second rename, a save leaves the file and .tmp on one chain. The next save truncates .tmp, and
-// only the backup's own removal by the SDK's recovery keeps the new content off the chain it then frees.
-TEST_F(StoreRecovery, ASaveAfterACutSecondRenameKeepsTheFile) {
-  card({{"/filler", "x"}, {"/filler2", "x"}});
-  put(PATH, OLD);
-  Storage.remove("/filler");
-  Storage.remove("/filler2");
-  reboot();
-  fakeSd::cutInside = 4;
-  EXPECT_THROW(save(2), fakeSd::PowerCut);
-  reboot();
-  ASSERT_EQ(load(), 2);
-  ASSERT_TRUE(save(3));
-  writeOtherFiles();
-  EXPECT_EQ(load(), 3);
-}
-
 // Bookmarks follow their book: nothing may stay at the old path for a later book to find.
 TEST_F(StoreRecovery, MovingAFileTakesItsBackupAlong) {
   constexpr char TO[] = "/.crosspoint/moved.json";
@@ -233,7 +216,8 @@ TEST_F(StoreRecovery, MovingAFileTakesItsBackupAlong) {
     EXPECT_TRUE(moved);
     EXPECT_FALSE(has(PATH) || has(BAK));
     EXPECT_EQ(load(), 0);  // the next book at the old path starts empty
-    EXPECT_EQ(get(withMain ? TO : TO_BAK), OLD);
+    EXPECT_EQ(get(TO), OLD);
+    EXPECT_FALSE(has(TO_BAK));
   }
 }
 
@@ -246,54 +230,11 @@ TEST_F(StoreRecovery, AMoveThatCannotFinishMovesNothing) {
   card({{PATH, NEW}, {BAK, OLD}, {TO, OLD}});
   EXPECT_FALSE(PersistableStoreBase::moveDocFile(PATH, TO, moved));
   card({{PATH, NEW}, {BAK, OLD}});
-  fakeSd::renameFails = {BAK};
+  fakeSd::fileSyncFails = true;
   EXPECT_FALSE(PersistableStoreBase::moveDocFile(PATH, TO, moved));
   EXPECT_FALSE(moved);
   EXPECT_EQ(get(PATH), NEW);
-  EXPECT_EQ(get(BAK), OLD);
   EXPECT_FALSE(has(TO));
-}
-
-// A save cut in its first rename leaves the file and .bak on one chain, and a move takes both along. Nothing
-// may free it at the new path, a second cut during the move included.
-TEST_F(StoreRecovery, MovingAFileAfterACutRenameFreesNothing) {
-  constexpr char TO[] = "/.crosspoint/moved.json";
-  const auto cutSave = [] {
-    reboot();
-    card({{PATH, OLD}});
-    fakeSd::cutInside = 3;
-    EXPECT_THROW(save(2), fakeSd::PowerCut);
-    reboot();
-  };
-  const auto readAt = [](const char* path) {
-    JsonDocument doc;
-    return PersistableStoreBase::readDocFromFile(path, doc) ? doc["v"] | 0 : 0;
-  };
-  bool moved = false;
-  cutSave();
-  ASSERT_TRUE(PersistableStoreBase::moveDocFile(PATH, TO, moved));
-  const unsigned steps = fakeSd::mutation;
-  EXPECT_EQ(readAt(TO), 1);
-  writeOtherFiles();
-  EXPECT_EQ(readAt(TO), 1);
-
-  for (const bool inside : {false, true}) {
-    for (unsigned cut = 1; cut <= steps; ++cut) {
-      SCOPED_TRACE(std::to_string(cut) + (inside ? " inside" : " after"));
-      cutSave();
-      (inside ? fakeSd::cutInside : fakeSd::cutAfter) = cut;
-      try {
-        PersistableStoreBase::moveDocFile(PATH, TO, moved);
-      } catch (const fakeSd::PowerCut&) {
-      }
-      reboot();
-      // Wherever the file is now, loading it must not free it.
-      const char* at = has(TO) ? TO : PATH;
-      EXPECT_EQ(readAt(at), 1);
-      writeOtherFiles();
-      EXPECT_EQ(readAt(at), 1);
-    }
-  }
 }
 
 // A save of unchanged content cut before the backup goes: two real copies, and no .tmp.
@@ -308,7 +249,7 @@ TEST_F(StoreRecovery, AnIdenticalBackupOfAFinishedSaveDoesNotBringADeletedFileBa
 // A cut inside the recovery rename leaves two names on one chain even without a .tmp before it.
 TEST_F(StoreRecovery, ARecoveryWithoutATemporaryIsStillSafeToCut) {
   card({{BAK, OLD}});
-  fakeSd::cutInside = 2;  // the mark is made first
+  fakeSd::cutInside = 1;
   EXPECT_THROW(load(), fakeSd::PowerCut);
   reboot();
   ASSERT_TRUE(has(PATH) && has(BAK));
@@ -367,6 +308,9 @@ TEST_F(StoreRecovery, ABackupThatCannotBeComparedIsKept) {
   fakeSd::readFails = {BAK};
   EXPECT_EQ(load(), 2);
   EXPECT_TRUE(has(BAK));
+  EXPECT_FALSE(save(3));  // it may be the file's second name
+  EXPECT_EQ(get(PATH), NEW);
+  fakeSd::readFails.clear();
   ASSERT_TRUE(save(3));
   EXPECT_EQ(load(), 3);
 }
@@ -377,6 +321,136 @@ TEST_F(StoreRecovery, DifferencesPastTheFirstChunkAndInLengthCount) {
     card({{PATH, "{" + padding + R"("v":2})"}, {BAK, stale}});
     EXPECT_EQ(load(), 2);
     EXPECT_FALSE(has(BAK));
+  }
+}
+// Cut anywhere, then cut again anywhere: the file still holds the old or the new content, and stays usable.
+constexpr char MOVED[] = "/.crosspoint/moved.json";
+
+int readAt(const char* path) {
+  JsonDocument doc;
+  return PersistableStoreBase::readDocFromFile(path, doc) ? doc["v"] | 0 : 0;
+}
+
+bool saveAt(const char* path, const int v) {
+  JsonDocument doc;
+  doc["v"] = v;
+  return PersistableStoreBase::writeDocToFile(path, doc);
+}
+
+enum class Op { Save, Load, Move };
+
+struct Cut {
+  unsigned step = 0;  // 0: runs to the end
+  bool inside = false;
+};
+
+// Runs op on the card as it is. False once the step is past the last one.
+bool run(const Op op, const Cut cut) {
+  reboot();
+  (cut.inside ? fakeSd::cutInside : fakeSd::cutAfter) = cut.step;
+  bool wasCut = false;
+  try {
+    bool moved = false;
+    if (op == Op::Save) save(2);
+    if (op == Op::Load) load();
+    if (op == Op::Move) PersistableStoreBase::moveDocFile(PATH, MOVED, moved);
+  } catch (const fakeSd::PowerCut&) {
+    wasCut = true;
+  }
+  reboot();
+  return wasCut;
+}
+
+// What is there now must be v 1 or 2, survive other writes, and take a further save that survives them too.
+// `both`: a cut move leaves a copy under each name, and saving one must not touch the other.
+void check(const bool existed) {
+  for (const char* path : {PATH, MOVED}) {
+    SCOPED_TRACE(path);
+    const bool there = has(path) || has((std::string(path) + ".bak").c_str());
+    const int before = readAt(path);
+    writeOtherFiles();
+    EXPECT_EQ(readAt(path), before);
+    if (there && existed) {
+      EXPECT_TRUE(before == 1 || before == 2) << before;
+    } else {
+      EXPECT_TRUE(before == 0 || before == 1 || before == 2) << before;
+    }
+  }
+  const int moved = readAt(MOVED);
+  const char* first = moved != 0 ? MOVED : PATH;
+  const char* second = moved != 0 ? PATH : MOVED;
+  if (existed) EXPECT_NE(readAt(first), 0) << "the file is gone";
+  const int untouched = readAt(second);
+  ASSERT_TRUE(saveAt(first, 3));
+  writeOtherFiles();
+  EXPECT_EQ(readAt(first), 3);
+  EXPECT_EQ(readAt(second), untouched);
+  if (untouched != 0) {
+    ASSERT_TRUE(saveAt(second, 4));
+    writeOtherFiles();
+    EXPECT_EQ(readAt(second), 4);
+    EXPECT_EQ(readAt(first), 3);
+  }
+}
+
+void everyCut(const std::initializer_list<std::pair<const char*, std::string>> files, const bool existed) {
+  for (const Op first : {Op::Save, Op::Load, Op::Move}) {
+    for (const bool firstInside : {false, true}) {
+      for (unsigned i = 1;; ++i) {
+        card(files);
+        if (!run(first, {i, firstInside})) break;
+        const auto names = fakeSd::names;
+        const auto chains = fakeSd::chains;
+        const auto used = fakeSd::used;
+        const auto restore = [&] {
+          fakeSd::names = names;
+          fakeSd::chains = chains;
+          fakeSd::used = used;
+        };
+        const std::string one = "op " + std::to_string(static_cast<int>(first)) + " cut " + std::to_string(i) +
+                                (firstInside ? " inside" : " after");
+        {
+          SCOPED_TRACE(one);
+          check(existed);
+        }
+        for (const Op next : {Op::Save, Op::Load, Op::Move}) {
+          for (const bool nextInside : {false, true}) {
+            for (unsigned j = 1;; ++j) {
+              restore();
+              if (!run(next, {j, nextInside})) break;
+              SCOPED_TRACE(one + ", op " + std::to_string(static_cast<int>(next)) + " cut " + std::to_string(j) +
+                           (nextInside ? " inside" : " after"));
+              check(existed);
+              if (::testing::Test::HasFailure()) return;
+            }
+          }
+        }
+        if (::testing::Test::HasFailure()) return;
+      }
+    }
+  }
+}
+
+TEST_F(StoreRecovery, EveryCutOfASaveLoadOrMoveThenAnotherKeepsTheFile) { everyCut({{PATH, OLD}}, true); }
+
+TEST_F(StoreRecovery, EveryCutFromABackupAloneKeepsTheFile) { everyCut({{BAK, OLD}}, true); }
+
+TEST_F(StoreRecovery, EveryCutFromADamagedFileAndItsBackupKeepsTheFile) { everyCut({{PATH, "{"}, {BAK, OLD}}, true); }
+
+TEST_F(StoreRecovery, EveryCutOfAFirstSaveLeavesTheNewContentOrNone) { everyCut({}, false); }
+
+// The next save of a cut first rename, with nothing loaded in between.
+TEST_F(StoreRecovery, ASaveRightAfterACutRenameKeepsTheFile) {
+  for (const unsigned step : {3u, 4u}) {
+    SCOPED_TRACE(step);
+    reboot();
+    card({{PATH, OLD}});
+    fakeSd::cutInside = step;
+    EXPECT_THROW(save(2), fakeSd::PowerCut);
+    reboot();
+    ASSERT_TRUE(save(3));
+    writeOtherFiles();
+    EXPECT_EQ(load(), 3);
   }
 }
 }  // namespace

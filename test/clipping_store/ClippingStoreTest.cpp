@@ -281,3 +281,23 @@ TEST(ClippingStore, MoveRefusesExistingDestinationHistoryAndDeleteCleansSidecars
   EXPECT_FALSE(Storage.exists((path + ".bak").c_str()));
   EXPECT_FALSE(Storage.exists((path + ".tmp").c_str()));
 }
+
+// A cut rename leaves .bak or .tmp as a second name of the file. The next save removes or truncates both.
+TEST(ClippingStore, ASaveAfterACutRenameKeepsTheHighlights) {
+  for (const char* suffix : {".bak", ".tmp"}) {
+    SCOPED_TRACE(suffix);
+    fake::reset();
+    ClippingStore store;
+    ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
+    ASSERT_EQ(add(store, "first"), Result::Added);
+    const std::string path = storePath();
+    fake::files[path + suffix] = fake::files.at(path);
+    ASSERT_EQ(add(store, "second"), Result::Added);
+    store.unload();
+    ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
+    ASSERT_EQ(store.clippingCount(), 2u);
+    std::string text;
+    EXPECT_TRUE(store.readClippingText(0, text));
+    EXPECT_EQ(text, "first");
+  }
+}

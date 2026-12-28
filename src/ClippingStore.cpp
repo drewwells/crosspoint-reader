@@ -1,5 +1,6 @@
 #include "ClippingStore.h"
 
+#include <CutRename.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -548,6 +549,8 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
     }
     LOG_INF("CLIP", "Recovered clipping backup: %s", storeFilePath.c_str());
   }
+  // A cut rename may have left .tmp or .bak on the file's own clusters; removing it would free the highlights.
+  if (!cutRename::park(storeFilePath.c_str())) return false;
   if (Storage.exists(tmpPath.c_str())) Storage.remove(tmpPath.c_str());
   if (Storage.exists(backupPath.c_str()) && Storage.exists(storeFilePath.c_str())) Storage.remove(backupPath.c_str());
 

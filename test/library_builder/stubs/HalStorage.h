@@ -242,7 +242,16 @@ class HalStorage {
   bool openFileForWrite(const char* module, const std::string& path, HalFile& file) {
     return openFileForWrite(module, path.c_str(), file);
   }
-  bool remove(const char* path) { return fake::files.erase(path) != 0; }
+  // Two names on one node are a cut rename's: removing either frees what both show.
+  bool remove(const char* path) {
+    const auto found = fake::files.find(path);
+    if (found == fake::files.end()) return false;
+    const auto node = found->second;
+    fake::files.erase(found);
+    for (const auto& [name, other] : fake::files)
+      if (other == node) other->bytes.assign(5, 0xEE);
+    return true;
+  }
   bool rename(const char* from, const char* to) {
     if (fake::fail(fake::failRename) || !exists(from) || exists(to)) return false;
     std::vector<std::pair<std::string, std::shared_ptr<fake::Node>>> moved;

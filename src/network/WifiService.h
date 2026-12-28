@@ -109,18 +109,18 @@ void useSavedNetworks();
 
 class Lease {
  public:
-  void hold(Reason) {}
-  void drop() {}
+  static void hold(Reason) {}
+  static void drop() {}
 };
 class Radio {
  public:
-  void take() {}
-  void give() {}
+  static void take() {}
+  static void give() {}
 };
 class Yield {
  public:
-  void take() {}
-  void give() {}
+  static void take() {}
+  static void give() {}
 };
 inline bool radioIsOff() { return true; }
 inline void begin() {}

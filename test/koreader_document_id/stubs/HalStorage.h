@@ -1,6 +1,7 @@
 #pragma once
 // One file on a card that can fail a seek or a read.
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <string>
 

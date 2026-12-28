@@ -33,12 +33,15 @@ Compare compareFiles(const char* path, const char* other) {
   return sizeA != sizeB ? Compare::Differ : Compare::Same;
 }
 
-// An identical backup can be on the file's own clusters only after a cut rename. A cut save leaves its .tmp
-// beside them, and markRename() makes one before the renames that have none.
+// A cut rename leaves two names on one chain, and its .tmp stays: a cut save leaves one, markRename() makes
+// one before the renames that have none. With a .tmp, an identical backup may be on the file's own clusters,
+// and a .tmp that matches the file may be: then the backup is the only copy the next save cannot free.
 bool isStaleBackup(const char* path, const std::string& backup) {
   const Compare compared = compareFiles(path, backup.c_str());
-  if (compared != Compare::Same) return compared == Compare::Differ;
-  return !Storage.exists((std::string(path) + ".tmp").c_str());
+  if (compared == Compare::Unknown) return false;
+  const std::string tmp = std::string(path) + ".tmp";
+  if (!Storage.exists(tmp.c_str())) return true;
+  return compared == Compare::Differ && compareFiles(path, tmp.c_str()) == Compare::Differ;
 }
 
 void markRename(const char* path) {

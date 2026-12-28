@@ -201,6 +201,23 @@ TEST_F(StoreRecovery, LoadingAfterACutRenameFreesNothingTheStoreHolds) {
   }
 }
 
+// Cut in its second rename, a save leaves the file and .tmp on one chain. The next save truncates .tmp, and
+// only the backup's own removal by the SDK's recovery keeps the new content off the chain it then frees.
+TEST_F(StoreRecovery, ASaveAfterACutSecondRenameKeepsTheFile) {
+  card({{"/filler", "x"}, {"/filler2", "x"}});
+  put(PATH, OLD);
+  Storage.remove("/filler");
+  Storage.remove("/filler2");
+  reboot();
+  fakeSd::cutInside = 4;
+  EXPECT_THROW(save(2), fakeSd::PowerCut);
+  reboot();
+  ASSERT_EQ(load(), 2);
+  ASSERT_TRUE(save(3));
+  writeOtherFiles();
+  EXPECT_EQ(load(), 3);
+}
+
 // Bookmarks follow their book: nothing may stay at the old path for a later book to find.
 TEST_F(StoreRecovery, MovingAFileTakesItsBackupAlong) {
   constexpr char TO[] = "/.crosspoint/moved.json";

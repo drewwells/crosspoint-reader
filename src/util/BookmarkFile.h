@@ -19,6 +19,9 @@ struct SyncState {
 
 bool load(const std::string& bookPath, std::vector<BookmarkEntry>& bookmarks, SyncState* state = nullptr);
 
+// False after a load that could not read the file. The list from it must be loaded again before it is saved.
+bool canSave(const std::string& bookPath);
+
 // Saves the bookmarks for bookPath, creating the bookmarks directory as needed.
 // Once the book has been synced, a bookmark missing from the list is recorded as a pending deletion.
 bool save(const std::string& bookPath, const std::vector<BookmarkEntry>& bookmarks);

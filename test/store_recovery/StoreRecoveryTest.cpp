@@ -1,6 +1,8 @@
 #include <HalStorage.h>
 #include <PersistableStore.h>
 #include <gtest/gtest.h>
+#include <util/BookmarkFile.h>
+#include <util/BookmarkUtil.h>
 
 #include <string>
 
@@ -336,6 +338,28 @@ TEST_F(StoreRecovery, AFileThatCouldNotBeReadIsNotSavedOver) {
   fakeSd::readFails.clear();
   Storage.remove(PATH);
   EXPECT_TRUE(save(4));
+}
+
+// A caller whose load failed holds an empty list. It stays off the card even once the card reads again.
+TEST_F(StoreRecovery, BookmarksThatCouldNotBeLoadedAreNotSavedOver) {
+  const std::string book = "/book.epub";
+  const std::string path = BookmarkUtil::getBookmarkPath(book);
+  const std::string two = R"({"bookmarks":[{"xpath":"/a"},{"xpath":"/b"}]})";
+  card({});
+  put(path, two);
+  fakeSd::readFails = {path};
+  std::vector<BookmarkEntry> list;
+  EXPECT_FALSE(BookmarkFile::load(book, list));
+  fakeSd::readFails.clear();
+  list.push_back({"/c", "", "", 0.5f});
+  EXPECT_FALSE(BookmarkFile::save(book, list));
+  EXPECT_EQ(get(path), two);
+  // Loaded again, the list holds the others and may be saved.
+  ASSERT_TRUE(BookmarkFile::load(book, list));
+  list.push_back({"/c", "", "", 0.5f});
+  EXPECT_TRUE(BookmarkFile::save(book, list));
+  ASSERT_TRUE(BookmarkFile::load(book, list));
+  EXPECT_EQ(list.size(), 3u);
 }
 
 TEST_F(StoreRecovery, ABackupThatCannotBeComparedIsKept) {

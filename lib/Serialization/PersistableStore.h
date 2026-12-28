@@ -53,6 +53,10 @@ class PersistableStoreBase {
   // does not exist (expected on first boot); logs on read/parse failure.
   static bool readDocFromFile(const char* path, JsonDocument& doc);
 
+  // False while the file's last load could not read it: writeDocToFile() refuses, because what the caller
+  // holds is not the file's.
+  static bool canReplace(const char* path);
+
   // Moves a JSON file and the .bak a cut save may have left, which would otherwise be loaded for whatever
   // later takes the old path. False, with nothing moved: the target is taken or a rename failed.
   // `moved`: there was something to move.

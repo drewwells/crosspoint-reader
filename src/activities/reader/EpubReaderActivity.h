@@ -66,6 +66,8 @@ class EpubReaderActivity final : public ReaderActivity {
   bool idlePrewarmBackward = false;
   unsigned long lastRenderCompleteMs = 0;
   bool bookmarkRemoved = false;
+  bool bookmarkFailed = false;  // the last change did not reach the card
+  bool bookmarksRead = false;   // cachedBookmarks holds what the card holds
   std::vector<BookmarkEntry> cachedBookmarks;
   bool recentsEntryRemoved = false;
   unsigned long bookmarkMessageTime = 0UL;

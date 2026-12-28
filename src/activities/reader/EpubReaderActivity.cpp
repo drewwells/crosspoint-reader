@@ -2157,7 +2157,9 @@ void EpubReaderActivity::renderBook() {
   }
 
   if (showBookmarkMessage) {
-    GUI.drawPopup(renderer, bookmarkRemoved ? tr(STR_BOOKMARK_REMOVED) : tr(STR_BOOKMARK_ADDED));
+    GUI.drawPopup(renderer, bookmarkFailed    ? tr(STR_SAVE_PROGRESS_FAILED)
+                            : bookmarkRemoved ? tr(STR_BOOKMARK_REMOVED)
+                                              : tr(STR_BOOKMARK_ADDED));
   }
 
   if (showDictionaryMessage) {
@@ -3806,12 +3808,27 @@ void EpubReaderActivity::loadCachedBookmarks() {
   }
 
   BookmarkFile::load(epub->getPath(), cachedBookmarks);
+  bookmarksRead = BookmarkFile::canSave(epub->getPath());
   updateBookmarkFlag();
 }
 
 void EpubReaderActivity::addBookmark() {
   if (!section || !epub) return;
   LOG_DBG("ERS", "Toggle bookmark at spine %d, page %d", currentSpineIndex, section ? section->currentPage : -1);
+  bookmarkFailed = false;
+  if (!bookmarksRead) {
+    // The load failed when the book was opened: try again, or leave the file alone. A page that turns out
+    // to be bookmarked stays so: nothing on screen said it was.
+    loadCachedBookmarks();
+    if (!bookmarksRead || currentPageBookmarked) {
+      bookmarkFailed = !bookmarksRead;
+      bookmarkRemoved = false;
+      showBookmarkMessage = true;
+      bookmarkMessageTime = millis();
+      requestUpdate();
+      return;
+    }
+  }
   int currentPage;
   int pageCount;
   {
@@ -3861,6 +3878,9 @@ void EpubReaderActivity::addBookmark() {
 
   if (!BookmarkFile::save(epub->getPath(), cachedBookmarks)) {
     LOG_ERR("ERS", "Failed to save bookmarks");
+    bookmarkFailed = true;
+    showBookmarkMessage = true;
+    bookmarkMessageTime = millis();
   }
   requestUpdate();
 }

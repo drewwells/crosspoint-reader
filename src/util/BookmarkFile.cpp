@@ -63,7 +63,17 @@ bool BookmarkFile::load(const std::string& bookPath, std::vector<BookmarkEntry>&
   return true;
 }
 
+bool BookmarkFile::canSave(const std::string& bookPath) {
+  return PersistableStoreBase::canReplace(BookmarkUtil::getBookmarkPath(bookPath).c_str());
+}
+
 bool BookmarkFile::save(const std::string& bookPath, const std::vector<BookmarkEntry>& bookmarks) {
+  // Asked before the read below: that read may work now, and the caller's list still comes from the one
+  // that did not.
+  if (!canSave(bookPath)) {
+    LOG_ERR("BKM", "Bookmarks not saved: the file could not be read");
+    return false;
+  }
   // The lists callers hold do not carry deletions, so recover them from the file being replaced.
   SyncState state;
   {

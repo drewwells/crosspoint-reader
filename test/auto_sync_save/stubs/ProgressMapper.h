@@ -1,6 +1,7 @@
 #pragma once
 #include <CrossPointPosition.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -13,5 +14,9 @@ struct SavedProgressPosition {
 
 struct ProgressMapper {
   static CrossPointPosition toContentPosition(const std::shared_ptr<Epub>&, const SavedProgressPosition&) { return {}; }
-  static SavedProgressPosition toSavedProgress(const std::shared_ptr<Epub>&, const CrossPointPosition&) { return {}; }
+  static inline std::function<void()> duringMapping;
+  static SavedProgressPosition toSavedProgress(const std::shared_ptr<Epub>&, const CrossPointPosition&) {
+    if (duringMapping) duringMapping();
+    return {};
+  }
 };

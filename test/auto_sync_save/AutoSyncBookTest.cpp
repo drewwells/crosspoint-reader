@@ -3,6 +3,7 @@
 #include <HalMemory.h>
 #include <KOReaderDocumentId.h>
 #include <KOReaderSyncClient.h>
+#include <ProgressMapper.h>
 #include <WiFi.h>
 #include <gtest/gtest.h>
 
@@ -196,6 +197,14 @@ TEST_F(AutoSyncBook, AClosedBookThatWasReplacedSendsNothing) {
   autosync::bookClosed(BOOK);
   fakeCard::content = "new content";
   expectQuiet();
+}
+
+TEST_F(AutoSyncBook, ABookReplacedWhileItsPlaceIsBeingMappedSendsNothing) {
+  turnTo(0.7f);
+  autosync::bookClosed(BOOK);
+  ProgressMapper::duringMapping = [] { fakeCard::content = "new content"; };
+  expectQuiet();
+  ProgressMapper::duringMapping = nullptr;
 }
 
 TEST_F(AutoSyncBook, AnUnreadableFileKeepsTheUnsentPlace) {

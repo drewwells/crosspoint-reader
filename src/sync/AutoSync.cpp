@@ -193,6 +193,9 @@ class DeviceIo final : public placesync::Io {
       position.visibleTextOffset = entry.current.offset;
       const SavedProgressPosition saved = ProgressMapper::toSavedProgress(epub, position);
       progress = syncEngine::localProgress(document, entry.path, epub.get(), position, saved);
+      // The mapping read the file at the path: it must still be the book the place was noted in.
+      const placesync::Reply same = sameFile(entry.path);
+      if (same != placesync::Reply::Ok) return same;
 
       // Noted on the card before it leaves: if the answer is never recorded, the next fetch
       // still knows the server's place as ours.

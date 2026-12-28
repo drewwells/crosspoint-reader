@@ -70,22 +70,21 @@ std::string KOReaderDocumentId::calculate(const std::string& filePath) {
 
     // Seek to offset
     if (!file.seekSet(offset)) {
-      LOG_DBG("KODoc", "Failed to seek to offset %zu", offset);
-      continue;
+      LOG_ERR("KODoc", "Failed to seek to offset %zu", offset);
+      return "";
     }
 
     // Read up to CHUNK_SIZE bytes
     const size_t bytesToRead = std::min(CHUNK_SIZE, fileSize - offset);
     const int bytesRead = file.read(buffer, bytesToRead);
-    if (bytesRead < 0) {  // an SD error must not produce a hash of partial data
+    // A card error must not produce a hash of partial data: it would read as another book.
+    if (bytesRead != static_cast<int>(bytesToRead)) {
       LOG_ERR("KODoc", "Read failed at offset %zu", offset);
       return "";
     }
 
-    if (bytesRead > 0) {
-      md5.add(buffer, bytesRead);
-      totalBytesRead += bytesRead;
-    }
+    md5.add(buffer, bytesRead);
+    totalBytesRead += bytesRead;
   }
 
   // Calculate final hash

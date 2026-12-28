@@ -68,6 +68,16 @@ struct Device : Io {
     show(true, true);
   }
   void close() { book = OpenBook{}; }
+  // Opened after the saved position was lost, the way the reader does it.
+  void openWithoutSavedPlace() {
+    const bool unsent = openedBlank(entry());
+    open(unsent ? positionOf(entry().current) : 0, unsent);
+  }
+  // The automatic page turn: the reader's place, but not a move.
+  void autoTurnTo(const uint32_t position) {
+    page = position;
+    show(false, true);
+  }
   void pause() { now += PAUSE_MS; }
   // Follows the way the reader does: straight away, unless the user has turned a page.
   void goThere() {
@@ -674,4 +684,107 @@ TEST(PlaceSync, OnlyInputBegunOnAPaintedPromptAnswersIt) {
   EXPECT_FALSE(gate.armed());
   EXPECT_FALSE(gate.poll(20000 + PROMPT_SETTLE_MS, true, true));
   EXPECT_TRUE(gate.armed());
+}
+
+TEST(PlaceSync, ClearedCacheFollowsAnUnchangedServer) {
+  Server server;
+  Device device(server);
+  settle(device, 9000);
+  device.close();
+  device.openWithoutSavedPlace();
+  EXPECT_EQ(device.run(), Outcome::Kind::Follow);
+  EXPECT_EQ(server.sends, 0);
+  EXPECT_EQ(server.position(), 9000u);
+  EXPECT_EQ(device.page, 9000u);
+}
+
+TEST(PlaceSync, ClearedCacheFollowsANewerServer) {
+  Server server;
+  Device device(server);
+  settle(device, 9000);
+  server.set(60000);
+  device.openWithoutSavedPlace();
+  EXPECT_EQ(device.run(), Outcome::Kind::Follow);
+  EXPECT_EQ(server.sends, 0);
+  EXPECT_EQ(server.position(), 60000u);
+}
+
+TEST(PlaceSync, ClearedCacheSendsNothingToAServerWithoutAPlace) {
+  Server server;
+  Device device(server);
+  settle(device, 9000);
+  server.places.clear();
+  device.openWithoutSavedPlace();
+  EXPECT_EQ(device.run(), Outcome::Kind::Unchanged);
+  EXPECT_EQ(server.sends, 0);
+}
+
+TEST(PlaceSync, ClearedCacheKeepsAPlaceNeverSent) {
+  Server server;
+  Device device(server);
+  settle(device, 9000);
+  server.trouble = Reply::Retry;
+  device.turnTo(12000);
+  device.close();
+  device.run();
+  device.openWithoutSavedPlace();
+  EXPECT_EQ(device.page, 12000u);
+  server.trouble = Reply::Ok;
+  EXPECT_EQ(device.run(), Outcome::Kind::Recorded);
+  EXPECT_EQ(server.position(), 12000u);
+}
+
+TEST(PlaceSync, TheStartPageNeverReplacesAPlaceTheReaderCouldNotReturnTo) {
+  Server server;
+  Device device(server);
+  settle(device, 9000);
+  device.turnTo(12000);
+  device.close();
+  openedBlank(device.entry());
+  device.open(0, false);  // the place lies outside the replaced book
+  EXPECT_EQ(positionOf(device.entry().current), 12000u);
+}
+
+TEST(PlaceSync, ClearedCacheThenAPageTurnAsksInsteadOfSending) {
+  Server server;
+  Device device(server);
+  settle(device, 9000);
+  device.openWithoutSavedPlace();
+  device.turnTo(900);
+  EXPECT_EQ(device.run(), Outcome::Kind::Ask);
+  EXPECT_EQ(server.sends, 0);
+}
+
+TEST(PlaceSync, ClearedCacheNeverUploadsTheStartPageAtSleep) {
+  Server server;
+  Device device(server);
+  settle(device, 9000);
+  device.openWithoutSavedPlace();
+  const Remote there = remoteAt(9000);
+  EXPECT_FALSE(mayUploadAtSleep(&device.entry(), at(0), &there, toleranceFor(BOOK)));
+  EXPECT_FALSE(mayUploadAtSleep(nullptr, at(0), &there, toleranceFor(BOOK)));
+}
+
+TEST(PlaceSync, PagesTurnedAutomaticallyAreNotJumpedFromSilently) {
+  Server server;
+  Device device(server);
+  server.set(60000);
+  device.open(0, false);
+  device.autoTurnTo(5000);
+  EXPECT_EQ(device.run(), Outcome::Kind::Ask);
+  EXPECT_EQ(server.sends, 0);
+}
+
+TEST(PlaceSync, TheShownPageIsJudgedOnceItsEndIsKnown) {
+  Place page = at(9000);
+  const Place further = at(9000 + PAGE - 1);
+  EXPECT_EQ(checkShownPage(further, page, true), PageCheck::Wait);
+  EXPECT_EQ(checkShownPage(further, page, false), PageCheck::Elsewhere);
+  page.end = 9000 + PAGE;
+  EXPECT_EQ(checkShownPage(further, page, true), PageCheck::OnPage);
+  EXPECT_EQ(checkShownPage(at(9000 + PAGE), page, true), PageCheck::Elsewhere);
+  EXPECT_EQ(checkShownPage(at(8999), page, true), PageCheck::Elsewhere);
+  EXPECT_EQ(checkShownPage(at(CHAPTER + 5), page, true), PageCheck::Elsewhere);
+  page.hasOffset = false;  // the page itself is not laid out yet
+  EXPECT_EQ(checkShownPage(further, page, true), PageCheck::Wait);
 }

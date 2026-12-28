@@ -121,9 +121,10 @@ class EpubReaderActivity final : public ReaderActivity {
 
   // Background reading-place sync (sync/AutoSync). The reader reports the pages it shows and
   // goes to, or offers, the place the server has.
-  bool openedWithProgress = false;
+  // Loaded, turned to or jumped to; not just where a book without a saved position starts.
+  std::atomic<bool> ownPlace{false};
   std::atomic<bool> userMovedUnreported{false};
-  bool userMovedSinceOpen = false;                 // loop task
+  bool turnedSinceOpen = false;                    // loop task; automatic turns too
   std::optional<autosync::ServerPlace> syncOffer;  // loop task
   std::atomic<int> syncPromptPercent{-1};          // read by the render task; -1: no prompt
   std::atomic<bool> syncPromptShown{false};        // set once it is on screen
@@ -131,6 +132,9 @@ class EpubReaderActivity final : public ReaderActivity {
   placesync::PromptGate syncGate;                  // loop task
   uint32_t syncPromptVisit = 0;                    // loop task
   bool inputQuiet() const;
+  // Where the page after `page` starts; 0 unknown. Needs `section`.
+  uint32_t pageEndOffset(int page) const;
+  float fractionInSpine(const placesync::Place& place) const;
   void noteUserMove();
   void reportShownPage(int page, int pageCount, bool hasOffset, uint32_t offset, int spine, float spineFraction);
   // Takes the server's place or answers the prompt. True: the input of this pass is used up.

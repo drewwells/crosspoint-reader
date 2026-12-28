@@ -356,16 +356,25 @@ void tick(const bool bluetoothFirst) {
   start(std::move(job));
 }
 
-void bookOpened(const std::string& path) {
+bool bookOpened(const std::string& path, const bool hasSavedPlace, placesync::Place& unsent) {
   refreshAccount();
   std::lock_guard<std::mutex> lock(stateMutex);
   openBook = {};
   openBook.path = path;
   openBook.fetchDue = true;
   offerReady = false;
-  if (account.empty()) return;
+  if (account.empty()) return false;
   // Creating the entry even while switched off keeps records for the manual sync.
-  if (placesync::Entry* entry = store.use(path, account)) entry->held = false;
+  placesync::Entry* entry = store.use(path, account);
+  if (!entry) return false;
+  entry->held = false;
+  if (hasSavedPlace) return false;
+  if (placesync::openedBlank(*entry)) {
+    unsent = entry->current;
+    return true;
+  }
+  dirty = dirtyUrgent = true;
+  return false;
 }
 
 void pageShown(const std::string& path, const placesync::Place& place, const uint16_t page, const uint16_t pages,
@@ -423,6 +432,14 @@ void answered(const ServerPlace& place, void (*record)(placesync::Entry&, const 
 void followed(const ServerPlace& place) { answered(place, placesync::followed); }
 
 void dismissed(const ServerPlace& place) { answered(place, placesync::dismissed); }
+
+void agreed(const ServerPlace& place) {
+  answered(place, [](placesync::Entry& entry, const placesync::Remote& remote) {
+    placesync::recordSync(entry, entry.current, remote);
+  });
+}
+
+bool keepsPlaces() { return KOREADER_STORE.hasCredentials(); }
 
 void recordSynced(const std::string& path, const std::string& document, const placesync::Place& local,
                   const placesync::Remote& remote) {

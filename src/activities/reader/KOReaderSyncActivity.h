@@ -28,6 +28,9 @@ class KOReaderSyncActivity final : public Activity, private UiAppHost {
                                 CrossPointPosition localPosition, SavedProgressPosition localKoPos,
                                 std::string localChapterName, const bool pluginEventsOnly = false);
 
+  // The position handed in is only where an unread book starts: it never wins over the server.
+  void readerHoldsNoPlace() { noOwnPlace = true; }
+
   void onEnter() override;
   void onExit() override;
   void loop() override;
@@ -38,6 +41,7 @@ class KOReaderSyncActivity final : public Activity, private UiAppHost {
   wifiservice::Lease wifiLease;
   autosync::Suspend autoSyncPause;  // one sync of this book at a time
   bool clippingsFailed = false;
+  bool noOwnPlace = false;
   // The record under this book's own id, when the other id's was shown instead.
   std::optional<placesync::Remote> primaryRemote;
   enum State {

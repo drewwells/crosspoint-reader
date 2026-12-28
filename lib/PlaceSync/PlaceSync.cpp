@@ -68,8 +68,30 @@ Verdict decide(const Entry& entry, const Remote* remote, const Tolerance& tolera
   return reader ? Verdict::Send : Verdict::Nothing;
 }
 
+bool openedBlank(Entry& entry) {
+  if (entry.hasPlace && (entry.moved || !entry.synced || !samePage(entry.current, entry.local))) return true;
+  entry.hasPlace = false;
+  entry.synced = false;
+  entry.moved = false;
+  entry.held = false;
+  entry.sentXPath.clear();
+  entry.syncs++;
+  return false;
+}
+
+PageCheck checkShownPage(const Place& server, const Place& shown, const bool stillBuilding) {
+  if (!server.hasOffset || server.spine != shown.spine) return PageCheck::Elsewhere;
+  if (shown.hasOffset) {
+    if (server.offset < shown.offset) return PageCheck::Elsewhere;
+    if (shown.end != 0) return server.offset < shown.end ? PageCheck::OnPage : PageCheck::Elsewhere;
+  }
+  return stillBuilding ? PageCheck::Wait : PageCheck::Elsewhere;
+}
+
 void shown(Entry& entry, const Place& place, const uint16_t page, const uint16_t pages, const bool userMoved,
            const bool hadPlace) {
+  // The page a reader without a place of its own happens to show never replaces a known one.
+  if (entry.hasPlace && !hadPlace && !userMoved) return;
   entry.current = place;
   entry.page = page;
   entry.pages = pages;

@@ -78,6 +78,14 @@ enum class Verdict : uint8_t {
 // `remote` is null when the server has no place for the book.
 Verdict decide(const Entry& entry, const Remote* remote, const Tolerance& tolerance);
 
+// The book was opened with no saved place (cache cleared, file replaced or unreadable).
+// True: the record holds a place the server never got, and the reader should go back to it.
+// False: the record is reset, so the server's place is followed.
+bool openedBlank(Entry& entry);
+// Where the server's place is, against the page on screen. `stillBuilding`: the chapter's
+// later pages are still being laid out.
+enum class PageCheck : uint8_t { OnPage, Elsewhere, Wait };
+PageCheck checkShownPage(const Place& server, const Place& shown, bool stillBuilding);
 // The reader shows a page.
 void shown(Entry& entry, const Place& place, uint16_t page, uint16_t pages, bool userMoved, bool hadPlace);
 // The reader is about to upload `place`.

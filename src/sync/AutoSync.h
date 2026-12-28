@@ -27,7 +27,8 @@ void tick(bool bluetoothFirst);
 bool active();
 
 // The open book. None of these touch the card or wait for the network.
-void bookOpened(const std::string& path);
+// True: the book has no saved place, but `unsent` never reached the server: go back there.
+bool bookOpened(const std::string& path, bool hasSavedPlace, placesync::Place& unsent);
 void pageShown(const std::string& path, const placesync::Place& place, uint16_t page, uint16_t pages, bool userMoved,
                bool hadPlace);
 void bookClosed(const std::string& path);
@@ -35,6 +36,10 @@ void bookMoved(const std::string& from, const std::string& to);
 bool takeServerPlace(const std::string& path, ServerPlace& out);
 void followed(const ServerPlace& place);
 void dismissed(const ServerPlace& place);
+// The server's place is on the page shown: record it, nothing to ask.
+void agreed(const ServerPlace& place);
+// With a sync account: a book nobody has read yet must not be saved as read at its start.
+bool keepsPlaces();
 
 // Manual sync and Sync On Sleep share the record. These may write the card.
 void recordSynced(const std::string& path, const std::string& document, const placesync::Place& local,
@@ -60,13 +65,15 @@ class Suspend {
 inline void begin() {}
 inline void tick(bool) {}
 inline bool active() { return false; }
-inline void bookOpened(const std::string&) {}
+inline bool bookOpened(const std::string&, bool, placesync::Place&) { return false; }
 inline void pageShown(const std::string&, const placesync::Place&, uint16_t, uint16_t, bool, bool) {}
 inline void bookClosed(const std::string&) {}
 inline void bookMoved(const std::string&, const std::string&) {}
 inline bool takeServerPlace(const std::string&, ServerPlace&) { return false; }
 inline void followed(const ServerPlace&) {}
 inline void dismissed(const ServerPlace&) {}
+inline void agreed(const ServerPlace&) {}
+inline bool keepsPlaces() { return false; }
 inline void recordSynced(const std::string&, const std::string&, const placesync::Place&, const placesync::Remote&) {}
 inline bool sleepMayUpload(const std::string&, const std::string&, const placesync::Place&, const placesync::Remote*,
                            size_t) {

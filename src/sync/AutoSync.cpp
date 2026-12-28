@@ -36,9 +36,9 @@ constexpr size_t STORE_CAP = 64 * 1024;
 // The task runs the mapper and one TLS request; it exists only while there is work.
 constexpr uint32_t TASK_STACK = 16384;
 // Free internal memory needed to start a sync: its stack and TLS session held 45 to 55 KB, a
-// chapter build beside it 15 to 25 KB, and calm levels with Wi-Fi on were 99 to 112 KB. With
-// Wi-Fi on, 80 KB is also taken for about 20 ms at a time, whatever the reader does; no
-// threshold below the calm level leaves room for that on top of a sync.
+// chapter build beside it 15 to 25 KB, and calm levels with Wi-Fi on were 99 to 112 KB. 80 KB was
+// chosen when the radio also took 80 KB of internal memory in bursts, which now go to PSRAM; to
+// be looked at again after a measured run.
 constexpr size_t MIN_INTERNAL_FREE = 80 * 1024;
 // A shortage lasting this long is backed off like a failure, which lets the radio go.
 constexpr uint32_t MEMORY_WAIT_MS = 10000;

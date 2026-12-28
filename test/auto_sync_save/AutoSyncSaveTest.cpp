@@ -105,16 +105,34 @@ TEST_F(AutoSyncSave, AStaleBackupBesideGoodRecordsIsRemovedAtStart) {
   autosync::begin();
   EXPECT_EQ(unsentOffset(), 900u);
   EXPECT_EQ(fakeCard::files.count(RECORDS_BAK), 0u);
-  // An identical one may share the file's clusters.
+  // An identical one may share the file's clusters: set aside, not removed.
   fakeCard::files = {{RECORDS, current}, {RECORDS_BAK, current}};
   autosync::begin();
+  EXPECT_EQ(fakeCard::files.count(RECORDS_BAK), 0u);
+  EXPECT_EQ(fakeCard::files.count("/.crosspoint/placesync.bin.cut0"), 1u);
+  // What cannot be set aside is left alone.
+  fakeCard::files = {{RECORDS, current}, {RECORDS_BAK, old}};
+  fakeCard::parkFails = true;
+  autosync::begin();
   EXPECT_EQ(fakeCard::files.count(RECORDS_BAK), 1u);
+  fakeCard::parkFails = false;
   fakeCard::files.clear();
 }
 
+// A save whose temporary file would truncate or replace a cut rename's second name must not start.
+TEST_F(AutoSyncSave, NothingIsWrittenWhileASecondNameCannotBeSetAside) {
+  fakeCard::parkFails = true;
+  turnTo(7);
+  run(SAVED_AFTER_MS);
+  EXPECT_EQ(fakeCard::attempts, 0u);
+  EXPECT_EQ(savedPage(), 0);
+  fakeCard::parkFails = false;
+  run(5000);
+  EXPECT_EQ(savedPage(), 7);
+}
+
 TEST_F(AutoSyncSave, AFailedSaveIsTriedAgainUntilItWorks) {
-  for (bool* failure : {&fakeCard::openFails, &fakeCard::shortWrite, &fakeCard::closeFails, &fakeCard::replaceFails,
-                        &fakeCard::parkFails}) {
+  for (bool* failure : {&fakeCard::openFails, &fakeCard::shortWrite, &fakeCard::closeFails, &fakeCard::replaceFails}) {
     fakeCard::attempts = 0;
     fakeCard::saved.clear();
     *failure = true;

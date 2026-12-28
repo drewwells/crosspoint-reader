@@ -7,6 +7,39 @@
 #include <cstring>
 #include <limits>
 
+namespace {
+// A power cut inside a rename can leave both names on the same clusters. Removing or truncating one of
+// them then frees what the other holds, so that is only safe once their contents are known to differ.
+bool knownToDiffer(const char* path, const char* other) {
+  HalFile a;
+  HalFile b;
+  if (!Storage.openFileForRead("PERSIST", path, a) || !Storage.openFileForRead("PERSIST", other, b)) return false;
+  const size_t sizeA = a.fileSize();
+  const size_t sizeB = b.fileSize();
+  uint8_t chunkA[64];
+  uint8_t chunkB[64];
+  for (size_t left = sizeA < sizeB ? sizeA : sizeB; left > 0;) {
+    const size_t want = left < sizeof(chunkA) ? left : sizeof(chunkA);
+    if (a.read(chunkA, want) != static_cast<int>(want) || b.read(chunkB, want) != static_cast<int>(want)) return false;
+    if (memcmp(chunkA, chunkB, want) != 0) return true;
+    left -= want;
+  }
+  return sizeA != sizeB;
+}
+
+// writeFile() removes .bak and truncates .tmp. One that may share the file's clusters gets another name
+// instead, and keeps it for good.
+bool setAsideShared(const char* path, const char* suffix) {
+  const std::string sibling = std::string(path) + suffix;
+  if (!Storage.exists(path) || !Storage.exists(sibling.c_str()) || knownToDiffer(path, sibling.c_str())) return true;
+  for (char n = '0'; n <= '9'; n++) {
+    const std::string aside = sibling + ".link" + n;
+    if (!Storage.exists(aside.c_str())) return Storage.rename(sibling.c_str(), aside.c_str());
+  }
+  return true;
+}
+}  // namespace
+
 bool PersistableStoreBase::writeDocToFile(const char* path, const JsonDocument& doc) {
   Storage.mkdir("/.crosspoint");
   String json;
@@ -16,7 +49,7 @@ bool PersistableStoreBase::writeDocToFile(const char* path, const JsonDocument& 
     LOG_ERR("PERSIST", "Out of memory writing %s", path);
     return false;
   }
-  if (!Storage.writeFile(path, json)) {
+  if (!setAsideShared(path, ".bak") || !setAsideShared(path, ".tmp") || !Storage.writeFile(path, json)) {
     LOG_ERR("PERSIST", "Failed to write %s", path);
     return false;
   }
@@ -44,13 +77,17 @@ bool PersistableStoreBase::readDocFromFile(const char* path, JsonDocument& doc) 
   String json = Storage.readFile(path);
   auto error = deserializeJson(doc, json);
   if (!error) {
-    // The main file wins. A backup left beside it would replace it during the next save.
-    if (Storage.exists(path) && Storage.exists(backup.c_str())) Storage.remove(backup.c_str());
+    // The main file wins. A stale backup left beside it would replace it during the next save.
+    // One that may be the same clusters stays for that save to set aside.
+    if (Storage.exists(path) && Storage.exists(backup.c_str()) && knownToDiffer(path, backup.c_str())) {
+      Storage.remove(backup.c_str());
+    }
     return true;
   }
   LOG_ERR("PERSIST", "Failed to load %s: %s", path, error.c_str());
   if (!Storage.exists(backup.c_str()) || !isDamaged(path, json.length(), error)) return false;
-  // Only a backup that parses may take the damaged file's place.
+  // Only a backup that parses may take the damaged file's place. It differs from the damaged file, so
+  // removing that one cannot take the backup's clusters with it.
   if (deserializeJson(doc, Storage.readFile(backup.c_str()))) return false;
   if (!Storage.remove(path) || !Storage.rename(backup.c_str(), path)) LOG_ERR("PERSIST", "Failed to restore %s", path);
   return true;

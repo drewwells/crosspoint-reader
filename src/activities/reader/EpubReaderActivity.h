@@ -129,7 +129,8 @@ class EpubReaderActivity final : public ReaderActivity {
   bool turnedSinceOpen = false;                    // loop task; automatic turns too
   std::optional<autosync::ServerPlace> syncOffer;  // loop task
   std::atomic<int> syncPromptPercent{-1};          // read by the render task; -1: no prompt
-  std::atomic<bool> syncPromptShown{false};        // set once it is on screen
+  std::atomic<bool> syncPromptShown{false};        // the screen shows it now
+  bool syncPromptDrawn = false;                    // render task: this pass drew it
   Rect syncPromptRect{};                           // written before syncPromptShown
   placesync::PromptGate syncGate;                  // loop task
   uint32_t syncPromptVisit = 0;                    // loop task

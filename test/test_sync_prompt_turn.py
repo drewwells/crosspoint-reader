@@ -19,4 +19,11 @@ assert "closeSyncOffer" not in body("noteUserMove"), "a page turn answers the qu
 # The answers: Back stays, Confirm or a tap on the question goes. Nothing else closes it.
 assert reader.count("closeSyncOffer(false);") == 1
 assert "Button::Back" in reader[reader.index("closeSyncOffer(false);") - 250 : reader.index("closeSyncOffer(false);")]
-print("sync prompt: a page turn is no answer")
+# Answerable only while on screen: a pass that did not draw it (end of book, an error) disarms it.
+render = body("render")
+assert render.index("syncPromptDrawn = false;") < render.index("ReaderActivity::render(std::move")
+assert render.rstrip().endswith("syncPromptShown = syncPromptDrawn;"), "a pass can leave it armed unseen"
+assert "return;" not in render, "a pass can leave it armed unseen"
+assert reader.count("syncPromptShown = true") == 0
+assert "syncPromptDrawn = true;" in body("renderBook")
+print("sync prompt: a page turn is no answer, and it is answered only on screen")

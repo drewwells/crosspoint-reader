@@ -1752,12 +1752,16 @@ void EpubReaderActivity::beginLoanTimeSync() {
 }
 
 void EpubReaderActivity::render(RenderLock&& lock) {
+  // The question can be answered only while the last pass drew it: the end-of-book screen, an error or a
+  // panel does not.
+  syncPromptDrawn = false;
   if (loadFailurePopup.isActive()) {
     renderer.clearScreen();
     loadFailurePopup.processRender(renderer, mappedInput);
-    return;
+  } else {
+    ReaderActivity::render(std::move(lock));
   }
-  ReaderActivity::render(std::move(lock));
+  syncPromptShown = syncPromptDrawn;
 }
 
 bool EpubReaderActivity::remoteShortcut(const bool readerMenu) {
@@ -2183,7 +2187,7 @@ void EpubReaderActivity::renderBook() {
     char text[64];
     snprintf(text, sizeof(text), tr(STR_SYNC_OFFER), percent);
     syncPromptRect = GUI.drawPopup(renderer, text);
-    syncPromptShown = true;
+    syncPromptDrawn = true;
   }
 
   pageBufferStale = false;  // the page is back in the framebuffer

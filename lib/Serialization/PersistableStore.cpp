@@ -4,8 +4,11 @@
 #include <Logging.h>
 #include <ObfuscationUtils.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <vector>
 
 namespace {
 // A power cut inside a rename can leave both names on the same clusters. Removing one of them then frees
@@ -43,9 +46,30 @@ void markRename(const char* path) {
   HalFile file;
   if (!Storage.exists(tmp.c_str())) Storage.openFileForWrite("PERSIST", tmp.c_str(), file);
 }
+
+// Files whose last load could not read them. What is in memory is not theirs, so nothing is saved over them
+// until a load works or the file is gone.
+std::mutex unreadMutex;
+std::vector<std::string> unread;
+
+void setUnread(const char* path, const bool value) {
+  std::lock_guard<std::mutex> lock(unreadMutex);
+  const auto found = std::find(unread.begin(), unread.end(), path);
+  if (value && found == unread.end()) unread.emplace_back(path);
+  if (!value && found != unread.end()) unread.erase(found);
+}
+
+bool isUnread(const char* path) {
+  std::lock_guard<std::mutex> lock(unreadMutex);
+  return std::find(unread.begin(), unread.end(), path) != unread.end();
+}
 }  // namespace
 
 bool PersistableStoreBase::writeDocToFile(const char* path, const JsonDocument& doc) {
+  if (isUnread(path) && (Storage.exists(path) || Storage.exists((std::string(path) + ".bak").c_str()))) {
+    LOG_ERR("PERSIST", "Not saving over %s: it could not be read", path);
+    return false;
+  }
   Storage.mkdir("/.crosspoint");
   String json;
   serializeJson(doc, json);
@@ -83,6 +107,7 @@ bool PersistableStoreBase::readDocFromFile(const char* path, JsonDocument& doc) 
   String json = Storage.readFile(path);
   auto error = deserializeJson(doc, json);
   if (!error) {
+    setUnread(path, false);
     // The main file wins. A stale backup left beside it would replace it during the next save, or bring
     // back a file that was deleted over USB. One that may be on the same clusters stays.
     if (Storage.exists(path) && Storage.exists(backup.c_str()) && isStaleBackup(path, backup)) {
@@ -91,7 +116,10 @@ bool PersistableStoreBase::readDocFromFile(const char* path, JsonDocument& doc) 
     return true;
   }
   LOG_ERR("PERSIST", "Failed to load %s: %s", path, error.c_str());
-  if (!Storage.exists(backup.c_str()) || !isDamaged(path, json.length(), error)) return false;
+  // A damaged file, read in full, may be saved over.
+  const bool damaged = isDamaged(path, json.length(), error);
+  setUnread(path, !damaged);
+  if (!damaged || !Storage.exists(backup.c_str())) return false;
   // Only a backup that parses may take the damaged file's place. It differs from the damaged file, so
   // removing that one cannot take the backup's clusters with it.
   if (deserializeJson(doc, Storage.readFile(backup.c_str()))) return false;

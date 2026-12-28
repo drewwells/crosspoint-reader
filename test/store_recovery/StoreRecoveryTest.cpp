@@ -63,6 +63,11 @@ class StoreRecovery : public ::testing::Test {
     ASSERT_TRUE(mounted);
     reboot();
     fakeSd::clear();
+    // A load that worked: no earlier test leaves the store marked unreadable.
+    fakeSd::put(PATH, "{}");
+    load();
+    reboot();
+    fakeSd::clear();
   }
 };
 
@@ -249,6 +254,29 @@ TEST_F(StoreRecovery, ARecoveryWithoutATemporaryIsStillSafeToCut) {
   EXPECT_EQ(load(), 1);
   writeOtherFiles();
   EXPECT_EQ(load(), 1);
+}
+
+TEST_F(StoreRecovery, AFileThatCouldNotBeReadIsNotSavedOver) {
+  for (const bool tooLarge : {false, true}) {
+    SCOPED_TRACE(tooLarge);
+    const std::string content = tooLarge ? std::string(50001, ' ') : OLD;
+    card({{PATH, content}});
+    if (!tooLarge) fakeSd::readFails = {PATH};
+    EXPECT_EQ(load(), 0);
+    fakeSd::readFails.clear();
+    EXPECT_FALSE(save(3));  // the store holds defaults, not what the card holds
+    EXPECT_EQ(get(PATH), content);
+    put(PATH, OLD);
+    EXPECT_EQ(load(), 1);
+    EXPECT_TRUE(save(3));
+  }
+  // Deleted by hand: nothing left to protect.
+  card({{PATH, OLD}});
+  fakeSd::readFails = {PATH};
+  load();
+  fakeSd::readFails.clear();
+  Storage.remove(PATH);
+  EXPECT_TRUE(save(4));
 }
 
 TEST_F(StoreRecovery, ABackupThatCannotBeComparedIsKept) {

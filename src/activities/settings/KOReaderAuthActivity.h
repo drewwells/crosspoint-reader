@@ -3,6 +3,7 @@
 #include <functional>
 
 #include "activities/Activity.h"
+#include "network/WifiService.h"
 
 /**
  * Activity for testing KOReader credentials, or — in sign-up mode — creating a
@@ -23,6 +24,7 @@ class KOReaderAuthActivity final : public Activity {
   bool preventAutoSleep() override { return state == CONNECTING || state == AUTHENTICATING; }
 
  private:
+  wifiservice::Lease wifiLease;
   enum State { WIFI_SELECTION, CONNECTING, AUTHENTICATING, SUCCESS, FAILED };
 
   Mode mode = Mode::AUTHENTICATE;

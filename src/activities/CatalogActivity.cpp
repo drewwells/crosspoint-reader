@@ -22,7 +22,7 @@ void CatalogActivity::onEnter() {
 
 void CatalogActivity::onExit() {
   Activity::onExit();
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
+  if (!wifiservice::kPersists && WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
     silentRestart();
@@ -30,7 +30,9 @@ void CatalogActivity::onExit() {
 }
 
 bool CatalogActivity::wifiConnected() {
-  return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
+  const bool connected = WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
+  if (connected) wifiLease.hold(wifiservice::Reason::User);
+  return connected;
 }
 
 void CatalogActivity::fail(const StrId message, const std::string& detail) {
@@ -63,10 +65,12 @@ void CatalogActivity::launchWifiSelection() {
   state = State::WIFI_SELECTION;
   requestUpdate();
   startActivityForResult(std::move(wifi), [this](const ActivityResult& result) {
-    if (result.isCancelled)
+    if (result.isCancelled) {
       wifiSelectionCancelled();
-    else
+    } else {
+      wifiLease.hold(wifiservice::Reason::User);
       startBrowse();
+    }
   });
 }
 

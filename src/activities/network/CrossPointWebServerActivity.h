@@ -7,6 +7,7 @@
 #include "NetworkModeSelectionActivity.h"
 #include "activities/Activity.h"
 #include "network/CrossPointWebServer.h"
+#include "network/WifiService.h"
 
 // Web server activity states
 enum class WebServerActivityState {
@@ -66,6 +67,10 @@ class CrossPointWebServerActivity final : public Activity {
   void onWifiSelectionComplete(bool connected);
   void startAccessPoint();
   void startWebServer();
+
+  // PSRAM boards: the lease keeps the joined network; the hotspot takes the radio.
+  wifiservice::Lease wifiLease;
+  wifiservice::Radio wifiRadio;
 
  public:
   explicit CrossPointWebServerActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,

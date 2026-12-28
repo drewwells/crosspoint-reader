@@ -15,6 +15,7 @@
 #include "network/WifiPowerSaveGuard.h"
 
 void KOReaderAuthActivity::onWifiSelectionComplete(const bool success) {
+  if (success) wifiLease.hold(wifiservice::Reason::User);
   if (!success) {
     {
       RenderLock lock(*this);
@@ -70,7 +71,7 @@ void KOReaderAuthActivity::onEnter() {
 void KOReaderAuthActivity::onExit() {
   Activity::onExit();
 
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
+  if (!wifiservice::kPersists && WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
     silentRestart();

@@ -124,8 +124,10 @@ void PluginHubInstallActivity::cleanupStagedFiles() {
 }
 
 void PluginHubInstallActivity::wifiSelectionCancelled() {
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
+  if (!wifiservice::kPersists) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
   ActivityResult result;
   result.isCancelled = true;
   setResult(std::move(result));

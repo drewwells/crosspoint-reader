@@ -3,6 +3,7 @@
 #include "activities/Activity.h"
 #include "components/OptionPopup.h"
 #include "network/OtaUpdater.h"
+#include "network/WifiService.h"
 
 class OtaUpdateActivity : public Activity {
   enum State {
@@ -32,6 +33,8 @@ class OtaUpdateActivity : public Activity {
 
   void onWifiSelectionComplete(bool success);
   void runUpdateInstall();
+
+  wifiservice::Lease wifiLease;
 
  public:
   explicit OtaUpdateActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)

@@ -19,6 +19,7 @@
 #include "fontIds.h"
 #include "util/PluginEvents.h"
 #include "util/QrUtils.h"
+#include "util/RestoreAfterTransfer.h"
 #include "util/TaskWatchdog.h"
 
 namespace {
@@ -123,8 +124,16 @@ void CrossPointWebServerActivity::onExit() {
   // session in place, so re-read event subscriptions here.
   pluginevents::refreshSubscriptions();
 
-  // Skip reboot if WiFi was never activated (e.g. user backed out of mode selection).
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
+  if constexpr (wifiservice::kPersists) {
+    // The hotspot ends here; a joined network stays for the service to manage.
+    if (isApMode && WiFi.getMode() != WIFI_MODE_NULL) {
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_OFF);
+    }
+    wifiRadio.give();
+    restoreAfterTransfer(renderer);
+  } else if (WiFi.getMode() != WIFI_MODE_NULL) {
+    // Skip reboot if WiFi was never activated (e.g. user backed out of mode selection).
     if (isApMode) {
       WiFi.softAPdisconnect(true);
     } else {
@@ -143,7 +152,7 @@ void CrossPointWebServerActivity::onNetworkModeSelected(const NetworkMode mode) 
   // fragmented enough that tight boards (X3) abort mid-activation. Reboot once
   // into a pristine heap and land straight back here; the flag prevents a second
   // reboot on that return. No-op on touch boards, which fall through.
-  if (mode == NetworkMode::JOIN_NETWORK && !startInJoinNetwork) {
+  if (!wifiservice::kPersists && mode == NetworkMode::JOIN_NETWORK && !startInJoinNetwork) {
     silentRestartToJoinNetwork();  // does not return on non-touch boards
   }
 
@@ -164,7 +173,7 @@ void CrossPointWebServerActivity::onNetworkModeSelected(const NetworkMode mode) 
   // The OPDS browser joins Wi-Fi itself. Wi-Fi is still on if the user backed
   // out of Join Network; turn it off so onExit does not restart to Home.
   if (mode == NetworkMode::OPDS_BROWSER) {
-    if (WiFi.getMode() != WIFI_MODE_NULL) {
+    if (!wifiservice::kPersists && WiFi.getMode() != WIFI_MODE_NULL) {
       WiFi.disconnect(false);
       WiFi.mode(WIFI_OFF);
     }
@@ -201,8 +210,10 @@ void CrossPointWebServerActivity::onNetworkModeSelected(const NetworkMode mode) 
 
   if (mode == NetworkMode::JOIN_NETWORK) {
     // STA mode - launch WiFi selection
-    LOG_DBG("WEBACT", "Turning on WiFi (STA mode)...");
-    WiFi.mode(WIFI_STA);
+    if (!wifiservice::kPersists) {
+      LOG_DBG("WEBACT", "Turning on WiFi (STA mode)...");
+      WiFi.mode(WIFI_STA);
+    }
 
     state = WebServerActivityState::WIFI_SELECTION;
     LOG_DBG("WEBACT", "Launching WifiSelectionActivity...");
@@ -229,6 +240,7 @@ void CrossPointWebServerActivity::onWifiSelectionComplete(const bool connected) 
   if (connected) {
     // Get connection info before exiting subactivity
     isApMode = false;
+    wifiLease.hold(wifiservice::Reason::User);
 
     // Start mDNS for hostname resolution
     restartMdns(AP_HOSTNAME, "WEBACT");
@@ -255,6 +267,7 @@ void CrossPointWebServerActivity::startAccessPoint() {
   LOG_DBG("WEBACT", "Free heap before AP start: %d bytes", ESP.getFreeHeap());
 
   // Configure and start the AP
+  wifiRadio.take();
   WiFi.mode(WIFI_AP);
   delay(100);
 

@@ -16,6 +16,7 @@
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "network/WifiStation.h"
 #include "util/PluginEvents.h"
 
 namespace fui = freeink::ui;
@@ -142,6 +143,19 @@ void WifiSelectionActivity::onEnter() {
   // Trigger first update to show scanning message
   requestUpdate();
 
+  if constexpr (wifiservice::kPersists) {
+    usingService = false;
+    if (allowAutoConnect && savedCredentialCount != 0) {
+      usingService = true;
+      autoConnecting = true;
+      lease.hold(wifiservice::Reason::User);
+      return;
+    }
+    radio.take();
+    startWifiScan();
+    return;
+  }
+
   // Attempt to auto-connect to known networks. Try the last successful
   // network first for speed, then scan and try any visible saved networks by
   // signal strength. The user can interrupt this and show the scan result.
@@ -167,10 +181,13 @@ void WifiSelectionActivity::onExit() {
 
   LOG_DBG("WIFI", "Free heap at onExit start: %d bytes", ESP.getFreeHeap());
 
-  // Stop any ongoing WiFi scan
+  // Stop any ongoing WiFi scan, unless the service is the one scanning
   LOG_DBG("WIFI", "Deleting WiFi scan...");
-  WiFi.scanDelete();
+  if (!usingService) WiFi.scanDelete();
   LOG_DBG("WIFI", "Free heap after scanDelete: %d bytes", ESP.getFreeHeap());
+
+  lease.drop();
+  radio.give();
 
   // Note: We do NOT disconnect WiFi here - the parent activity
   // (CrossPointWebServerActivity) manages WiFi connection state. We just clean
@@ -480,32 +497,44 @@ void WifiSelectionActivity::attemptConnection() {
   connectionError.clear();
   requestUpdate();
 
-  WiFi.persistent(false);  // Credentials are managed by WifiCredentialStore; suppress SDK NVS auto-connect
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect(true, true);  // Abort any in-progress SDK auto-connect and clear NVS-saved SSID
-  delay(100);
+  wifistation::join(selectedSSID, selectedRequiresPassword ? enteredPassword : std::string());
+}
 
-  // Scan all channels so networks with multiple APs use the strongest matching
-  // BSSID instead of the first match found by the framework's default fast scan.
-  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
-  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+void WifiSelectionActivity::leaveService() {
+  usingService = false;
+  radio.take();
+  lease.drop();
+}
 
-  // Set hostname so routers show "CrossPoint-Reader-AABBCCDDEEFF" instead of "esp32-XXXXXXXXXXXX"
-  uint8_t mac[6] = {};
-  const esp_err_t macResult = esp_read_mac(mac, ESP_MAC_WIFI_STA);
-  if (macResult == ESP_OK) {
-    char hostname[sizeof("CrossPoint-Reader-") + 12];
-    snprintf(hostname, sizeof(hostname), "CrossPoint-Reader-%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3],
-             mac[4], mac[5]);
-    WiFi.setHostname(hostname);
-  } else {
-    LOG_ERR("WIFI", "Failed to read station MAC for hostname (err=%d)", static_cast<int>(macResult));
+// Waits for the service's join. When no saved network works, or the user asks, the screen takes
+// the radio and lists what is around.
+void WifiSelectionActivity::followService() {
+  const bool cancel = mappedInput.wasPressed(MappedInputManager::Button::Back);
+  const bool showList = mappedInput.wasPressed(MappedInputManager::Button::Confirm);
+  if (cancel) {
+    onComplete(false);
+    return;
   }
-
-  if (selectedRequiresPassword && !enteredPassword.empty()) {
-    WiFi.begin(selectedSSID.c_str(), enteredPassword.c_str());
-  } else {
-    WiFi.begin(selectedSSID.c_str());
+  const wifiservice::State service = wifiservice::state();
+  if (showList || service == wifiservice::State::Failed) {
+    leaveService();
+    startWifiScan();
+    manualNetworkListRequested = showList;
+    return;
+  }
+  const std::string network = wifiservice::ssid();
+  if (service == wifiservice::State::Connected && WiFi.status() == WL_CONNECTED) {
+    selectedSSID = network;
+    usedSavedPassword = true;
+    onConnected();
+    return;
+  }
+  const auto next = network.empty() ? WifiSelectionState::SCANNING : WifiSelectionState::AUTO_CONNECTING;
+  if (next != state || network != selectedSSID) {
+    RenderLock lock(*this);
+    state = next;
+    selectedSSID = network;
+    requestUpdate();
   }
 }
 
@@ -517,62 +546,7 @@ void WifiSelectionActivity::checkConnectionStatus() {
   const wl_status_t status = WiFi.status();
 
   if (status == WL_CONNECTED) {
-    // Successfully connected
-    IPAddress ip = WiFi.localIP();
-    char ipStr[16];
-    snprintf(ipStr, sizeof(ipStr), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
-    connectedIP = ipStr;
-    autoConnecting = false;
-
-#if defined(ENABLE_SERIAL_LOG) && LOG_LEVEL >= 2
-    uint8_t connectedBssid[6] = {};
-    WiFi.BSSID(connectedBssid);
-    LOG_DBG("WIFI", "Connected BSSID: %02x:%02x:%02x:%02x:%02x:%02x, channel: %d, RSSI: %d dBm",
-            static_cast<unsigned>(connectedBssid[0]), static_cast<unsigned>(connectedBssid[1]),
-            static_cast<unsigned>(connectedBssid[2]), static_cast<unsigned>(connectedBssid[3]),
-            static_cast<unsigned>(connectedBssid[4]), static_cast<unsigned>(connectedBssid[5]), WiFi.channel(),
-            WiFi.RSSI());
-#endif
-
-    // Sync RTC from NTP on the first successful WiFi connection only. The DS3231
-    // drifts ~2 ppm so one sync is enough; users can force a re-sync from
-    // Settings > System > Clock > Sync clock now.
-    if (halClock.isAvailable() && !SETTINGS.clockHasBeenSynced) {
-      if (halClock.syncFromNTP()) {
-        SETTINGS.clockHasBeenSynced = 1;
-        SETTINGS.saveToFile();
-      }
-    }
-
-    // Every station join is a chance to snap the loan-clock floor to real
-    // time (non-blocking; see TrustedTime).
-    trustedtime::startSync();
-
-    // Save this as the last connected network - SD card operations need lock as
-    // we use SPI for both
-    {
-      RenderLock lock(*this);
-      WIFI_STORE.setLastConnectedSsid(selectedSSID);
-    }
-
-    // Every station join is a window where plugin senders are deliverable, so
-    // drain the plugin outboxes here (web server up and sleep entry are the
-    // other such moments). Cheap no-op when nothing is queued.
-    pluginevents::drain(&renderer);
-
-    // If we entered a new password, ask if user wants to save it
-    // Otherwise, immediately complete so parent can start web server
-    if (!usedSavedPassword && !enteredPassword.empty()) {
-      state = WifiSelectionState::SAVE_PROMPT;
-      savePromptSelection = 0;  // Default to "Yes"
-      requestUpdate();
-    } else {
-      // Using saved password or open network - complete immediately
-      LOG_DBG("WIFI",
-              "Connected with saved/open credentials, "
-              "completing immediately");
-      onComplete(true);
-    }
+    onConnected();
     return;
   }
 
@@ -607,7 +581,70 @@ void WifiSelectionActivity::checkConnectionStatus() {
   }
 }
 
+void WifiSelectionActivity::onConnected() {
+  IPAddress ip = WiFi.localIP();
+  char ipStr[16];
+  snprintf(ipStr, sizeof(ipStr), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+  connectedIP = ipStr;
+  autoConnecting = false;
+
+#if defined(ENABLE_SERIAL_LOG) && LOG_LEVEL >= 2
+  uint8_t connectedBssid[6] = {};
+  WiFi.BSSID(connectedBssid);
+  LOG_DBG("WIFI", "Connected BSSID: %02x:%02x:%02x:%02x:%02x:%02x, channel: %d, RSSI: %d dBm",
+          static_cast<unsigned>(connectedBssid[0]), static_cast<unsigned>(connectedBssid[1]),
+          static_cast<unsigned>(connectedBssid[2]), static_cast<unsigned>(connectedBssid[3]),
+          static_cast<unsigned>(connectedBssid[4]), static_cast<unsigned>(connectedBssid[5]), WiFi.channel(),
+          WiFi.RSSI());
+#endif
+
+  // Sync RTC from NTP on the first successful WiFi connection only. The DS3231
+  // drifts ~2 ppm so one sync is enough; users can force a re-sync from
+  // Settings > System > Clock > Sync clock now.
+  if (halClock.isAvailable() && !SETTINGS.clockHasBeenSynced) {
+    if (halClock.syncFromNTP()) {
+      SETTINGS.clockHasBeenSynced = 1;
+      SETTINGS.saveToFile();
+    }
+  }
+
+  // Every station join is a chance to snap the loan-clock floor to real
+  // time (non-blocking; see TrustedTime).
+  trustedtime::startSync();
+
+  // Save this as the last connected network - SD card operations need lock as
+  // we use SPI for both
+  {
+    RenderLock lock(*this);
+    WIFI_STORE.setLastConnectedSsid(selectedSSID);
+  }
+
+  // Every station join is a window where plugin senders are deliverable, so
+  // drain the plugin outboxes here (web server up and sleep entry are the
+  // other such moments). Cheap no-op when nothing is queued.
+  pluginevents::drain(&renderer);
+
+  // If we entered a new password, ask if user wants to save it
+  // Otherwise, immediately complete so parent can start web server
+  if (!usedSavedPassword && !enteredPassword.empty()) {
+    state = WifiSelectionState::SAVE_PROMPT;
+    savePromptSelection = 0;  // Default to "Yes"
+    requestUpdate();
+  } else {
+    // Using saved password or open network - complete immediately
+    LOG_DBG("WIFI",
+            "Connected with saved/open credentials, "
+            "completing immediately");
+    onComplete(true);
+  }
+}
+
 void WifiSelectionActivity::loop() {
+  if (usingService) {
+    followService();
+    return;
+  }
+
   // Check scan progress
   if (state == WifiSelectionState::SCANNING) {
     if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {

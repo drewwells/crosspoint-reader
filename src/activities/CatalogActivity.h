@@ -4,6 +4,7 @@
 
 #include "UiListActivity.h"
 #include "network/HttpDownloader.h"
+#include "network/WifiService.h"
 
 // Network catalogs share input, child screens, and transfer lifecycle. Each
 // catalog supplies its own feed/auth protocol and navigation destinations.
@@ -59,7 +60,8 @@ class CatalogActivity : public UiListActivity {
     return state == State::CHECK_WIFI || state == State::WIFI_SELECTION || state == State::SEARCH_INPUT ||
            state == State::LOADING || state == State::DOWNLOADING || state == State::AUTH;
   }
-  static bool wifiConnected();
+  // Also keeps the connection while this screen lives.
+  bool wifiConnected();
   // `detail` (e.g. "HTTP 404") follows the message when not empty.
   void fail(StrId message, const std::string& detail = {});
   void beginLoading();
@@ -81,6 +83,8 @@ class CatalogActivity : public UiListActivity {
   bool buildStatusScreen(UiScreen& screen, bool boldError = true, bool showDownloadTotal = false);
 
  private:
+  wifiservice::Lease wifiLease;
+
   static void onSearchEvent(const freeink::ui::ActionEvent&, void* user);
   static void onCancelEvent(const freeink::ui::ActionEvent&, void* user);
   void onDownloadProgress(size_t downloaded, size_t total);

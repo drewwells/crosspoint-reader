@@ -6,6 +6,7 @@
 #include <Logging.h>
 #include <freertos/semphr.h>
 
+#include <atomic>
 #include <cassert>
 
 #include "HalGPIO.h"
@@ -23,6 +24,7 @@ class HalPowerManager {
   enum LockMode { None, NormalSpeed };
   LockMode currentLockMode = None;
   SemaphoreHandle_t modeMutex = nullptr;  // Protect access to currentLockMode
+  std::atomic<bool> radioClaimed{false};
 
  public:
 #if BOARD_HAS_PSRAM
@@ -37,6 +39,9 @@ class HalPowerManager {
 
   // Control CPU frequency for power saving
   void setPowerSaving(bool enabled);
+
+  // The radio is about to start on another task: no low-power speed until released.
+  void setRadioClaimed(const bool claimed) { radioClaimed.store(claimed); }
 
   // Setup wake up GPIO and enter deep sleep
   // Should be called inside main loop() to handle the currentLockMode

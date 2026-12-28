@@ -432,7 +432,7 @@ void SettingsActivity::toggleSelectedSetting() {
           // these rows only save credentials, so nothing here would ever
           // release the driver's heap. The scan alone brings it up, so tear
           // down whether or not the user joined a network.
-          if (WiFi.getMode() == WIFI_MODE_NULL) return;
+          if (wifiservice::kPersists || WiFi.getMode() == WIFI_MODE_NULL) return;
           WiFi.disconnect(false);
           delay(30);
           // Unlike the onExit() teardowns, this runs from the loop task with

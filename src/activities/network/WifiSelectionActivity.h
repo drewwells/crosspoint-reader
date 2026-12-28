@@ -8,6 +8,7 @@
 
 #include "activities/Activity.h"
 #include "components/UiAppHost.h"
+#include "network/WifiService.h"
 #include "util/ButtonNavigator.h"
 
 struct Rect;
@@ -94,6 +95,12 @@ class WifiSelectionActivity final : public Activity, private UiAppHost {
   // Saved SSIDs already attempted during the current auto-connect session.
   std::vector<std::string> autoAttemptedSsids;
 
+  // Boards with PSRAM: the Wi-Fi service joins saved networks while this screen holds the
+  // lease; the screen takes the radio itself only for the list and typed passwords.
+  wifiservice::Lease lease;
+  wifiservice::Radio radio;
+  bool usingService = false;
+
   // Save/forget prompt selection (0 = Yes, 1 = No)
   int savePromptSelection = 0;
   int forgetPromptSelection = 0;
@@ -139,6 +146,9 @@ class WifiSelectionActivity final : public Activity, private UiAppHost {
   void promptPasswordEntry();
   void attemptConnection();
   void checkConnectionStatus();
+  void followService();
+  void leaveService();
+  void onConnected();
   bool tryAutoConnectCredential(const WifiCredential& cred);
   bool tryNextSavedNetworkFromScan();
   void handleAutoConnectFailure();

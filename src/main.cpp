@@ -58,6 +58,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "network/CrossPointWebServer.h"
+#include "network/WifiService.h"
 #include "platform/UsbSerialJtagHandoff.h"
 #include "sync/SyncEngine.h"
 #include "util/ButtonNavigator.h"
@@ -95,6 +96,7 @@ static unsigned long debugWifiStartedAt = 0;
 // hook gives up so the device can return to its normal sleep behavior.
 static constexpr unsigned long kWifiDebugConnectTimeoutMs = 30000;
 static std::unique_ptr<CrossPointWebServer> debugWebServer;
+static wifiservice::Radio debugRadio;
 
 // Fonts
 EpdFont notosans14RegularFont(&notosans_14_regular);
@@ -378,6 +380,7 @@ static bool loadSleepFrameBuffer() {
 // Set while a sleep is in progress once its WiFi join has failed.
 static bool sleepJoinFailed = false;
 
+#ifndef BOARD_HAS_PSRAM
 // The saved networks to try at sleep, best first, at most two. One saved
 // network is tried directly. With several, a scan finds which are in range:
 // the last-used one comes first, then the strongest. The scan costs a few
@@ -413,16 +416,36 @@ static std::vector<WifiCredential> pickSleepNetworks() {
   }
   return picked;
 }
+#endif
 
 // Joins a saved network for work done on the way into sleep.
 // Bounded by a 10-second deadline per network, two networks at most, and
-// skipped below 20% battery; every reason
+// skipped below 20% battery (by the Wi-Fi service on PSRAM boards); every reason
 // for not connecting is logged, because sleep itself never reports a failure.
 static bool joinWifiForSleep(const bool showPopup) {
   if (WiFi.status() == WL_CONNECTED) return true;
   // Plugin delivery and book sync both call this; a failed join is not repeated in the same sleep.
   if (sleepJoinFailed) return false;
   sleepJoinFailed = true;
+#ifdef BOARD_HAS_PSRAM
+  if (showPopup) GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  wifiservice::Lease lease;
+  lease.hold(wifiservice::Reason::Sleep);
+  // A scan and two joins, with room to spare. The loop task is here, so tick from here.
+  const unsigned long deadline = millis() + 35000;
+  auto state = wifiservice::State::Connecting;
+  while (millis() < deadline) {
+    wifiservice::tick({false, false});
+    state = wifiservice::state();
+    if (state == wifiservice::State::Connected && WiFi.status() == WL_CONNECTED) break;
+    if (state == wifiservice::State::Failed || state == wifiservice::State::Blocked) break;
+    delay(100);
+  }
+  if (state != wifiservice::State::Connected || WiFi.status() != WL_CONNECTED) {
+    LOG_INF("SLP", "Sleep WiFi join failed (battery below 20%%, or no saved network)");
+    return false;
+  }
+#else
   // A failed reading is not a low battery: only a known low level skips the join.
   uint16_t battery = 0;
   if (!powerManager.readBatteryPercentage(battery)) {
@@ -461,6 +484,7 @@ static bool joinWifiForSleep(const bool showPopup) {
     LOG_INF("SLP", "Join of %s timed out (status %d)", network.ssid.c_str(), static_cast<int>(WiFi.status()));
   }
   if (WiFi.status() != WL_CONNECTED) return false;
+#endif
   // Modem sleep can stall requests for seconds; the radio is torn down right after this work.
   WiFi.setSleep(false);
   trustedtime::startSync();  // snap the clock floor while the network is up
@@ -605,6 +629,7 @@ void enterDeepSleep(bool fromTimeout = false) {
   // Stop Bluetooth before plugin delivery can start WiFi; a timeout defers delivery.
   deepSleepInProgress = true;
   const bool bluetoothStopped = bleturner::beforeSleep(2000);
+  wifiservice::prepareSleep();
   if (!bluetoothStopped) LOG_ERR("SLP", "Bluetooth did not stop; deferring sleep-event delivery");
   sleepJoinFailed = false;
   deliverSleepPluginEvents(bluetoothStopped);
@@ -632,6 +657,7 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   // Tear down WiFi so the modem power domain isn't held alive across deep sleep.
   // Wake from deep sleep is effectively a chip reset, so no state needs to survive.
+  wifiservice::shutdown();
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
@@ -823,6 +849,7 @@ void setup() {
   // timestamps, loan-expiry checks).
   trustedtime::init();
   bleturner::begin(pageturner::host, SETTINGS.ble);
+  wifiservice::begin();
 
   switch (wakeupReason) {
     case HalGPIO::WakeupReason::PowerButton:
@@ -1022,7 +1049,15 @@ void loop() {
   scene.pageShown = homeShown || remoteContext;
   scene.storageBusy = activityManager.requiresExclusiveStorageLoop();
   scene.wifiOn = WiFi.getMode() != WIFI_MODE_NULL;
+  // Wi-Fi now stays on across screens: Bluetooth waits for it, and it waits for Bluetooth.
+  if (wifiservice::kPersists && (scene.wifiOn || wifiservice::claimsRadio())) scene.where = bleturner::Where::Elsewhere;
   bool remoteActed = bleturner::tick(scene);
+  if constexpr (wifiservice::kPersists) {
+    const auto ble = bleturner::status();
+    const bool turnerChosen = ble.compiledIn && SETTINGS.ble.enabled && SETTINGS.ble.peerAddr[0] != '\0';
+    wifiservice::tick({ble.running || ble.starting || ble.stopping || activityManager.requiresExclusiveStorageLoop(),
+                       turnerChosen && (remoteContext || homeShown)});
+  }
 
   if (activityManager.requiresExclusiveStorageLoop()) {
     // USB Drive handed the raw SD card to the host. Do not run screenshots,
@@ -1155,6 +1190,7 @@ void loop() {
           const String password = rest.substring(sep + 1);
           LOG_INF("DEBUGHOOK", "Connecting to WiFi SSID '%s'", ssid.c_str());
           powerManager.setPowerSaving(false);  // avoid WiFi init during clock-scaled low-power mode
+          debugRadio.take();
           WiFi.mode(WIFI_STA);
           WiFi.begin(ssid.c_str(), password.c_str());
           debugWifiConnecting = true;
@@ -1178,6 +1214,7 @@ void loop() {
       // Invalid credentials must not hold the device awake indefinitely.
       debugWifiConnecting = false;
       WiFi.mode(WIFI_OFF);
+      debugRadio.give();
       LOG_ERR("DEBUGHOOK", "WiFi connect timed out after %lu ms", kWifiDebugConnectTimeoutMs);
     } else {
       static unsigned long lastWifiLog = 0;

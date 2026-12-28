@@ -18,6 +18,7 @@ void OtaUpdateActivity::onWifiSelectionComplete(const bool success) {
     finish();
     return;
   }
+  wifiLease.hold(wifiservice::Reason::User);
 
   LOG_DBG("OTA", "WiFi connected, checking for update");
 
@@ -76,9 +77,11 @@ void OtaUpdateActivity::onWifiSelectionComplete(const bool success) {
 void OtaUpdateActivity::onEnter() {
   Activity::onEnter();
 
-  // Turn on WiFi immediately
-  LOG_DBG("OTA", "Turning on WiFi...");
-  WiFi.mode(WIFI_STA);
+  if (!wifiservice::kPersists) {
+    // Turn on WiFi immediately
+    LOG_DBG("OTA", "Turning on WiFi...");
+    WiFi.mode(WIFI_STA);
+  }
 
   // Launch WiFi selection subactivity
   LOG_DBG("OTA", "Launching WifiSelectionActivity...");
@@ -93,7 +96,7 @@ void OtaUpdateActivity::onExit() {
   // (loop() above) so the new firmware boots normally. Back-out paths land
   // here with wifi still active; silent-restart to free the LWIP/mbedTLS
   // fragmentation, same as the other wifi activities.
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
+  if (!wifiservice::kPersists && WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
     silentRestart();

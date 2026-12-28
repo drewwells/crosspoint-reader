@@ -21,6 +21,7 @@ void ClockSyncActivity::onEnter() {
   syncedTime[0] = '\0';
 
   if (WiFi.status() == WL_CONNECTED) {
+    wifiLease.hold(wifiservice::Reason::User);
     requestUpdate();
     return;
   }
@@ -32,7 +33,7 @@ void ClockSyncActivity::onEnter() {
 void ClockSyncActivity::onExit() {
   Activity::onExit();
 
-  if (shouldTearDownWifiOnExit && WiFi.getMode() != WIFI_MODE_NULL) {
+  if (!wifiservice::kPersists && shouldTearDownWifiOnExit && WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
     silentRestart();
@@ -52,6 +53,7 @@ void ClockSyncActivity::onWifiSelectionComplete(const bool connected) {
     return;
   }
 
+  wifiLease.hold(wifiservice::Reason::User);
   state = SYNCING;
   requestUpdate();
 }

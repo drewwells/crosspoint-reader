@@ -30,6 +30,7 @@ bool WifiCredentialStore::fromJson(JsonVariantConst doc) {
   // Tolerate a missing/invalid 'credentials' key (treat as empty list); only
   // a JSON parse error is fatal. A null JsonArray iterates zero times.
   credentials.clear();
+  revision_++;
   JsonArrayConst arr = doc["credentials"].as<JsonArrayConst>();
   credentials.reserve(std::min(arr.size(), MAX_NETWORKS));
   bool needsResave = false;
@@ -118,6 +119,7 @@ bool WifiCredentialStore::addCredential(const std::string& ssid, const std::stri
                               [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
     if (cred != credentials.end()) {
       cred->password = password;
+      revision_++;
       LOG_DBG("WCS", "Updated credentials for: %s", ssid.c_str());
     } else {
       // Check if we've reached the limit
@@ -128,6 +130,7 @@ bool WifiCredentialStore::addCredential(const std::string& ssid, const std::stri
 
       // Add new credential
       credentials.push_back({ssid, password});
+      revision_++;
       LOG_DBG("WCS", "Added credentials for: %s", ssid.c_str());
     }
   }
@@ -143,6 +146,7 @@ bool WifiCredentialStore::removeCredential(const std::string& ssid) {
       return false;  // Not found
     }
     credentials.erase(cred);
+    revision_++;
     LOG_DBG("WCS", "Removed credentials for: %s", ssid.c_str());
     if (ssid == lastConnectedSsid) lastConnectedSsid.clear();
   }

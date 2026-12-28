@@ -9,6 +9,7 @@
 #include "ProgressMapper.h"
 #include "activities/Activity.h"
 #include "components/UiAppHost.h"
+#include "network/WifiService.h"
 
 /**
  * Activity for syncing reading progress with KOReader sync server.
@@ -33,6 +34,7 @@ class KOReaderSyncActivity final : public Activity, private UiAppHost {
   bool preventAutoSleep() override { return state == CONNECTING || state == SYNCING || state == UPLOADING; }
 
  private:
+  wifiservice::Lease wifiLease;
   enum State {
     WIFI_SELECTION,
     CONNECTING,

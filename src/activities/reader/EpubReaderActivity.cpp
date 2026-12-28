@@ -61,6 +61,7 @@
 #include "clippings/ClippingsManager.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "network/WifiService.h"
 #include "sync/SyncEngine.h"
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
@@ -1679,10 +1680,14 @@ void EpubReaderActivity::beginLoanTimeSync() {
       finish();
       return;
     }
+    wifiservice::Lease lease;
+    lease.hold(wifiservice::Reason::User);
     GUI.drawPopup(renderer, tr(STR_SYNCING_TIME));
     const bool synced = trustedtime::syncNow(5000);
-    WiFi.disconnect(false);
-    delay(30);
+    if (!wifiservice::kPersists) {
+      WiFi.disconnect(false);
+      delay(30);
+    }
     if (!synced) {
       // Reopening would hit the same unverified-time refusal: offer a retry.
       const char* options[2] = {I18N.get(StrId::STR_RETRY), I18N.get(StrId::STR_OK_BUTTON)};
@@ -1700,7 +1705,7 @@ void EpubReaderActivity::beginLoanTimeSync() {
     APP_STATE.saveToFile();
     // Reboot straight back into this book with a clean heap (no-op on touch
     // boards, which fall through to the in-place relaunch below).
-    silentRestartToReader();
+    if (!wifiservice::kPersists) silentRestartToReader();
     activityManager.goToReader(bookPath);
   });
 }

@@ -111,6 +111,7 @@ void KOReaderSyncActivity::onWifiSelectionComplete(const bool success) {
   }
 
   LOG_DBG("KOSync", "WiFi connected, starting sync");
+  wifiLease.hold(wifiservice::Reason::User);
 
   // Keep the station fully awake for the short sync transaction. The web server
   // does the same because ESP32 modem sleep can introduce multi-second network
@@ -314,7 +315,7 @@ void KOReaderSyncActivity::performUpload() {
   }
 
   // Drop the radio while user reads the result; full teardown happens at silent reboot.
-  esp_wifi_stop();
+  if (!wifiservice::kPersists) esp_wifi_stop();
 
   if (result != KOReaderSyncClient::OK) {
     {
@@ -368,7 +369,10 @@ void KOReaderSyncActivity::onEnter() {
 void KOReaderSyncActivity::onExit() {
   Activity::onExit();
 
-  if (wifiActivated) {
+  if constexpr (wifiservice::kPersists) {
+    // The restart used to reset the reading orientation this screen applied.
+    renderer.setOrientation(GfxRenderer::Orientation::Portrait);
+  } else if (wifiActivated) {
     WiFi.disconnect(false);
     delay(30);
     silentRestartToReader();

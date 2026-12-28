@@ -1,11 +1,11 @@
 #include "HalPowerManager.h"
-#include <esp_system.h>
 
 #include <BoardConfig.h>
 #include <Logging.h>
 #include <PowerManager.h>
 #include <WiFi.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
 #include <soc/soc_caps.h>
 
 #include <cassert>
@@ -49,7 +49,7 @@ void HalPowerManager::setPowerSaving(bool enabled) {
   }
 
   auto wifiMode = WiFi.getMode();
-  if (wifiMode != WIFI_MODE_NULL) {
+  if (wifiMode != WIFI_MODE_NULL || radioClaimed.load()) {
     // Wifi is active, force disabling power saving
     enabled = false;
   }

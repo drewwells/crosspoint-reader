@@ -10,6 +10,7 @@
 #include "WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/RestoreAfterTransfer.h"
 #include "util/TaskWatchdog.h"
 
 namespace {
@@ -55,7 +56,9 @@ void CalibreConnectActivity::onExit() {
   webServer.reset();
   MDNS.end();
 
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
+  if constexpr (wifiservice::kPersists) {
+    restoreAfterTransfer(renderer);
+  } else if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
     silentRestart();
@@ -72,6 +75,7 @@ void CalibreConnectActivity::onWifiSelectionComplete(const bool connected) {
 }
 
 void CalibreConnectActivity::startWebServer() {
+  wifiLease.hold(wifiservice::Reason::User);
   state = CalibreConnectState::SERVER_STARTING;
   requestUpdate();
 

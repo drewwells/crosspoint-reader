@@ -6,6 +6,7 @@
 
 #include "activities/Activity.h"
 #include "network/CrossPointWebServer.h"
+#include "network/WifiService.h"
 
 enum class CalibreConnectState { WIFI_SELECTION, SERVER_STARTING, SERVER_RUNNING, ERROR };
 
@@ -35,6 +36,8 @@ class CalibreConnectActivity final : public Activity {
 
   void onWifiSelectionComplete(bool connected);
   void startWebServer();
+
+  wifiservice::Lease wifiLease;
 
  public:
   explicit CalibreConnectActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)

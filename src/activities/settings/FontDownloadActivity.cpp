@@ -26,6 +26,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "network/HttpDownloader.h"
+#include "util/RestoreAfterTransfer.h"
 
 namespace fui = freeink::ui;
 
@@ -76,7 +77,7 @@ void FontDownloadActivity::onBackButton() {
 
 void FontDownloadActivity::onEnter() {
   UiListActivity::onEnter();
-  WiFi.mode(WIFI_STA);
+  if (!wifiservice::kPersists) WiFi.mode(WIFI_STA);
   startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
                          [this](const ActivityResult& result) { onWifiSelectionComplete(!result.isCancelled); });
 }
@@ -84,7 +85,9 @@ void FontDownloadActivity::onEnter() {
 void FontDownloadActivity::onExit() {
   Activity::onExit();
 
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
+  if constexpr (wifiservice::kPersists) {
+    restoreAfterTransfer(renderer);
+  } else if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
     silentRestart();
@@ -96,6 +99,7 @@ void FontDownloadActivity::onWifiSelectionComplete(const bool success) {
     finish();
     return;
   }
+  wifiLease.hold(wifiservice::Reason::User);
 
   {
     RenderLock lock(*this);

@@ -2,6 +2,7 @@
 #include <ArduinoJson.h>
 #include <PersistableStore.h>
 
+#include <atomic>
 #include <optional>
 #include <string>
 #include <vector>
@@ -31,6 +32,7 @@ class WifiCredentialStore : public PersistableStore<WifiCredentialStore> {
   // serialization mutex. Readers only hold this briefly and never wait on SD
   // I/O; saveToFile() snapshots under this mutex from toJson().
   mutable std::mutex credentialMutex;
+  std::atomic<uint32_t> revision_{0};
 
   static constexpr size_t MAX_NETWORKS = 8;
   static constexpr size_t MAX_PASSWORD_LENGTH = 64;
@@ -52,6 +54,8 @@ class WifiCredentialStore : public PersistableStore<WifiCredentialStore> {
   std::optional<WifiCredential> getCredentialAt(size_t index) const;
   std::optional<std::string> getSsidAt(size_t index) const;
   size_t getCredentialCount() const;
+  // Changes when the saved networks may have.
+  uint32_t revision() const { return revision_.load(); }
   // Password-free snapshot for display/API consumers.
   std::vector<WifiCredentialSummary> getCredentialSummaries() const;
 

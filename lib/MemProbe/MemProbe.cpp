@@ -11,7 +11,9 @@
 #include <esp_heap_caps.h>
 #include <esp_memory_utils.h>
 #include <esp_private/cache_utils.h>
+#include <esp_private/wifi_os_adapter.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -584,8 +586,75 @@ void clear(const Step step) {
 
 void note(const char* what) { addMark(what, ' '); }
 
+namespace {
+
+// The Wi-Fi driver's malloc, wrapped to count. The wrapper only counts: it runs inside the driver.
+void* (*wifiMalloc)(size_t) = nullptr;
+portMUX_TYPE wifiLock = portMUX_INITIALIZER_UNLOCKED;
+WifiTally wifiTally;
+uint32_t mallocLimit = 1536;  // what setup() set for the fix
+
+void* IRAM_ATTR countedWifiMalloc(const size_t size) {
+  void* const p = wifiMalloc(size);
+  const bool external = p != nullptr && esp_ptr_external_ram(p);
+  portENTER_CRITICAL_SAFE(&wifiLock);
+  tallyWifi(wifiTally, size, external, p == nullptr && size > 0);
+  portEXIT_CRITICAL_SAFE(&wifiLock);
+  return p;
+}
+
+void countWifiMalloc() {
+  if (wifiMalloc) return;
+  wifiMalloc = g_wifi_osi_funcs._wifi_malloc;
+  g_wifi_osi_funcs._wifi_malloc = countedWifiMalloc;
+}
+
+}  // namespace
+
+void logWifi() {
+  static WifiTally copy;  // main loop only
+  portENTER_CRITICAL(&wifiLock);
+  copy = wifiTally;
+  portEXIT_CRITICAL(&wifiLock);
+  wifi_ps_type_t ps = WIFI_PS_NONE;
+  const int sleep = esp_wifi_get_ps(&ps) == ESP_OK ? static_cast<int>(ps) : -1;
+  LOG_INF("PRB", "wifimalloc limit=%u link=%d ps=%d calls=%u ext=%u failed=%u small=%u/%u other=%u/%u",
+          static_cast<unsigned>(mallocLimit), WiFi.status() == WL_CONNECTED ? 1 : 0, sleep,
+          static_cast<unsigned>(copy.calls), static_cast<unsigned>(copy.external), static_cast<unsigned>(copy.failed),
+          static_cast<unsigned>(copy.small), static_cast<unsigned>(copy.smallExternal),
+          static_cast<unsigned>(copy.other), static_cast<unsigned>(copy.otherExternal));
+  // size:calls/external, six to a line.
+  char line[160];
+  size_t used = 0;
+  size_t inLine = 0;
+  for (size_t i = 0; i < WIFI_SIZES && copy.sizes[i].size != 0; i++) {
+    const WifiSize& s = copy.sizes[i];
+    used += snprintf(line + used, sizeof(line) - used, " %u:%u/%u", static_cast<unsigned>(s.size),
+                     static_cast<unsigned>(s.calls), static_cast<unsigned>(s.external));
+    if (++inLine == 6 || i + 1 == WIFI_SIZES || copy.sizes[i + 1].size == 0) {
+      LOG_INF("PRB", "wifisizes%s", line);
+      used = 0;
+      inLine = 0;
+    }
+  }
+}
+
+bool setMallocLimit(const uint32_t bytes) {
+  if (bytes != 1536 && bytes != 4096) return false;
+  if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) return false;
+  logWifi();
+  heap_caps_malloc_extmem_enable(bytes);
+  portENTER_CRITICAL(&wifiLock);
+  wifiTally = WifiTally{};
+  portEXIT_CRITICAL(&wifiLock);
+  mallocLimit = bytes;
+  LOG_INF("PRB", "malloc limit now %u", static_cast<unsigned>(bytes));
+  return true;
+}
+
 void begin() {
   if (task) return;
+  countWifiMalloc();
   buffers = static_cast<Buffers*>(heap_caps_calloc(1, sizeof(Buffers), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!buffers) {
     LOG_ERR("PRB", "OOM: probe buffers (%u bytes PSRAM)", static_cast<unsigned>(sizeof(Buffers)));
@@ -677,6 +746,7 @@ void logWindow() {
           static_cast<unsigned>(freeBytes), static_cast<unsigned>(largest),
           static_cast<unsigned>(windowGapMs.exchange(0)), static_cast<unsigned>(uxTaskGetStackHighWaterMark(task)),
           static_cast<unsigned>(dropped), static_cast<unsigned>(reportsDropped.load()));
+  logWifi();
   heap_caps_monitor_local_minimum_free_size_start();
 }
 

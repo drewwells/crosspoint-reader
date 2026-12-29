@@ -62,6 +62,7 @@
 #include "platform/UsbSerialJtagHandoff.h"
 #include "sync/AutoSync.h"
 #include "sync/SyncEngine.h"
+#include "util/BookMove.h"
 #include "util/ButtonNavigator.h"
 #include "util/PluginEvents.h"
 #include "util/ScreenshotUtil.h"
@@ -816,6 +817,9 @@ void setup() {
   }
 
   HalSystem::checkPanic();
+
+  // Before anything opens a book: a power cut may have left its bookmarks under another name.
+  bookMove::settle();
 
   APP_STATE.loadFromFile();
   const bool isSleepWake = wakeupReason == HalGPIO::WakeupReason::PowerButton;

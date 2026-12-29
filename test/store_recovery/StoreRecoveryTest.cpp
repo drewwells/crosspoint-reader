@@ -1,6 +1,7 @@
 #include <HalStorage.h>
 #include <PersistableStore.h>
 #include <gtest/gtest.h>
+#include <util/BookMove.h>
 #include <util/BookmarkFile.h>
 #include <util/BookmarkUtil.h>
 
@@ -482,6 +483,389 @@ TEST_F(StoreRecovery, ASaveRightAfterACutRenameKeepsTheFile) {
     ASSERT_TRUE(save(3));
     writeOtherFiles();
     EXPECT_EQ(load(), 3);
+  }
+}
+
+// A rename or a move to the Read folder, step by step as the two callers do it. The books and the cache folder
+// are names on the card like any other.
+constexpr char BOOK_A[] = "/A.epub";
+constexpr char BOOK_B[] = "/B.epub";
+constexpr char BOOK_C[] = "/C.epub";
+
+std::string cacheOf(const std::string& book) {
+  return "/.crosspoint/epub_" + std::to_string(std::hash<std::string>{}(book)) + "_6_0";
+}
+std::string marksOf(const std::string& book) { return BookmarkUtil::getBookmarkPath(book); }
+std::string cached(const std::string& book) { return has(cacheOf(book)) ? get(cacheOf(book)) : "no cache"; }
+
+void renameInBrowser(const std::string& from, const std::string& to) {
+  if (Storage.exists(to.c_str())) return;
+  const std::string oldCache = cacheOf(from), newCache = cacheOf(to);
+  bookMove::plan(from, to, true, oldCache, newCache);
+  bool cacheMoved = false;
+  if (Storage.exists(oldCache.c_str())) {
+    if (Storage.exists(newCache.c_str()) || !Storage.rename(oldCache.c_str(), newCache.c_str())) {
+      bookMove::settle();
+      return;
+    }
+    cacheMoved = true;
+  }
+  const bool keep = PersistableStoreBase::docFileExists(marksOf(to));
+  bool moved = false;
+  if (!PersistableStoreBase::moveDocFile(marksOf(from), marksOf(to), moved) ||
+      !Storage.rename(from.c_str(), to.c_str())) {
+    if (moved) PersistableStoreBase::moveDocFile(marksOf(to), marksOf(from), moved, keep);
+    if (cacheMoved) Storage.rename(newCache.c_str(), oldCache.c_str());
+  }
+  bookMove::settle();
+}
+
+void moveToReadFolder(const std::string& from, const std::string& to) {
+  bookMove::plan(from, to, true, cacheOf(from), cacheOf(to));
+  if (Storage.rename(from.c_str(), to.c_str()) && Storage.exists(cacheOf(from).c_str())) {
+    Storage.rename(cacheOf(from).c_str(), cacheOf(to).c_str());
+  }
+  bool moved = false;
+  if (has(to)) PersistableStoreBase::moveDocFile(marksOf(from), marksOf(to), moved);
+  bookMove::settle();
+}
+
+using Flow = void (*)(const std::string&, const std::string&);
+
+std::vector<BookmarkEntry> marks(const std::string& book) {
+  std::vector<BookmarkEntry> list;
+  BookmarkFile::load(book, list);
+  return list;
+}
+
+std::string xpaths(const std::string& book) {
+  std::string all;
+  for (const auto& mark : marks(book)) all += mark.xpath;
+  return all;
+}
+
+// The book keeps its bookmarks and cache, takes a new bookmark, and another file is untouched.
+void expectBookWhole(const std::string& book, const std::string& expected) {
+  SCOPED_TRACE(book);
+  ASSERT_TRUE(has(book));
+  EXPECT_EQ(xpaths(book), expected);
+  EXPECT_EQ(cached(book), "cache A");
+  auto list = marks(book);
+  list.push_back({"/new", "", "", 0.5f});
+  ASSERT_TRUE(BookmarkFile::save(book, list));
+  writeOtherFiles();
+  EXPECT_EQ(xpaths(book), expected + "/new");
+  for (const char* other : {BOOK_A, BOOK_B, BOOK_C}) {
+    if (book != other) {
+      EXPECT_EQ(xpaths(other), "") << other;
+    }
+  }
+}
+
+void bookCard() {
+  card({});
+  put(BOOK_A, "book A");
+  put(cacheOf(BOOK_A), "cache A");
+  put(marksOf(BOOK_A), R"({"bookmarks":[{"xpath":"/a"},{"xpath":"/b"}]})");
+}
+
+bool runFlow(const Flow flow, const Cut cut) {
+  reboot();
+  (cut.inside ? fakeSd::cutInside : fakeSd::cutAfter) = cut.step;
+  bool wasCut = false;
+  try {
+    flow(BOOK_A, BOOK_B);
+  } catch (const fakeSd::PowerCut&) {
+    wasCut = true;
+  }
+  reboot();
+  return wasCut;
+}
+
+// What a start does, itself cut at `cut`, then a whole one.
+bool start(const Cut cut) {
+  reboot();
+  (cut.inside ? fakeSd::cutInside : fakeSd::cutAfter) = cut.step;
+  bool wasCut = false;
+  try {
+    bookMove::settle();
+  } catch (const fakeSd::PowerCut&) {
+    wasCut = true;
+  }
+  reboot();
+  if (wasCut) bookMove::settle();
+  return wasCut;
+}
+
+// After the start: the book is whole under its name, and can be renamed to `next`.
+void checkAfterStart(const std::string& next) {
+  writeOtherFiles();
+  // A cut inside the book's own rename leaves both names on one chain: nothing may be removed then.
+  if (has(BOOK_A) && has(BOOK_B)) {
+    EXPECT_EQ(xpaths(BOOK_A) + xpaths(BOOK_B), "/a/b");
+    return;
+  }
+  ASSERT_TRUE(has(BOOK_A) || has(BOOK_B));
+  const std::string at = has(BOOK_A) ? BOOK_A : BOOK_B;
+  EXPECT_EQ(xpaths(at), "/a/b");
+  if (next != at) {
+    // A cut inside the cache folder's rename leaves two names for it, which nothing here may remove.
+    if (has(cacheOf(at)) && has(cacheOf(next))) return;
+    renameInBrowser(at, next);
+    EXPECT_FALSE(has(at));
+  }
+  expectBookWhole(next, "/a/b");
+}
+
+void everyCutOfAFlow(const Flow flow) {
+  for (const bool inside : {false, true}) {
+    for (unsigned i = 1;; ++i) {
+      bookCard();
+      if (!runFlow(flow, {i, inside})) break;
+      const auto names = fakeSd::names;
+      const auto chains = fakeSd::chains;
+      const auto used = fakeSd::used;
+      for (const bool startInside : {false, true}) {
+        for (unsigned j = 0;; ++j) {
+          bool startCut = false;
+          for (const char* next : {BOOK_A, BOOK_B, BOOK_C}) {
+            SCOPED_TRACE("cut " + std::to_string(i) + (inside ? " inside" : " after") + ", start cut " +
+                         std::to_string(j) + (startInside ? " inside" : " after") + ", then " + next);
+            fakeSd::names = names;
+            fakeSd::chains = chains;
+            fakeSd::used = used;
+            startCut = start({j, startInside});
+            checkAfterStart(next);
+            if (::testing::Test::HasFailure()) return;
+          }
+          if (j > 0 && !startCut) break;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(StoreRecovery, ABookRenameCutAtAnyStepKeepsItsBookmarksAndCanBeRenamed) { everyCutOfAFlow(renameInBrowser); }
+
+TEST_F(StoreRecovery, AMoveToTheReadFolderCutAtAnyStepKeepsItsBookmarks) { everyCutOfAFlow(moveToReadFolder); }
+
+// What an earlier firmware's cut left: the same bookmarks under both names, and nothing noted.
+TEST_F(StoreRecovery, ACopyLeftByAnEarlierCutMoveDoesNotBlockTheNextOne) {
+  for (const char* next : {BOOK_B, BOOK_C}) {
+    SCOPED_TRACE(next);
+    reboot();
+    bookCard();
+    put(marksOf(BOOK_B), get(marksOf(BOOK_A)));
+    renameInBrowser(BOOK_A, next);
+    ASSERT_TRUE(has(next));
+    EXPECT_EQ(xpaths(next), "/a/b");
+    EXPECT_FALSE(has(marksOf(BOOK_A)));
+  }
+}
+
+TEST_F(StoreRecovery, BookmarksOfAnotherBookAtTheTargetStopTheRenameAndStay) {
+  const std::string theirs = R"({"bookmarks":[{"xpath":"/z"}]})";
+  for (const bool inside : {false, true}) {
+    for (unsigned i = 0;; ++i) {
+      SCOPED_TRACE(i);
+      bookCard();
+      put(marksOf(BOOK_B), theirs);
+      const std::string mine = get(marksOf(BOOK_A));
+      const bool wasCut = runFlow(renameInBrowser, {i, inside});
+      bookMove::settle();
+      EXPECT_TRUE(has(BOOK_A));
+      EXPECT_EQ(get(marksOf(BOOK_A)), mine);
+      EXPECT_EQ(get(marksOf(BOOK_B)), theirs);
+      EXPECT_EQ(cached(BOOK_A) + (has(cacheOf(BOOK_B)) ? "+" : ""), "cache A");
+      if (i > 0 && !wasCut) break;
+      if (::testing::Test::HasFailure()) return;
+    }
+  }
+}
+
+constexpr char NOTE[] = "/.crosspoint/bookmove.json";
+constexpr char SAVED_MARKS[] = R"({"bookmarks":[{"xpath":"/a"},{"xpath":"/b"}]})";
+
+void planMove(const std::string& from, const std::string& to) {
+  bookMove::plan(from, to, true, cacheOf(from), cacheOf(to));
+}
+
+// As the card holds it after the rename itself.
+void renameBook(const std::string& from, const std::string& to) {
+  ASSERT_TRUE(Storage.rename(from.c_str(), to.c_str()));
+}
+
+// The target held an equal copy before: going back, at once or at a later start, leaves both.
+TEST_F(StoreRecovery, ARenameThatFailsKeepsTheCopyThatWasAtTheTarget) {
+  for (const std::string& failing : {cacheOf(BOOK_A), std::string(BOOK_A)}) {
+    SCOPED_TRACE(failing);
+    reboot();
+    bookCard();
+    put(marksOf(BOOK_B), get(marksOf(BOOK_A)));
+    fakeSd::renameFails.insert(failing);
+    renameInBrowser(BOOK_A, BOOK_B);
+    fakeSd::renameFails.clear();
+    EXPECT_TRUE(has(BOOK_A));
+    EXPECT_EQ(xpaths(BOOK_A), "/a/b");
+    EXPECT_EQ(xpaths(BOOK_B), "/a/b");
+  }
+}
+
+TEST_F(StoreRecovery, ACutRenameKeepsTheCopyThatWasAtTheTarget) {
+  for (const bool inside : {false, true}) {
+    for (unsigned i = 1;; ++i) {
+      SCOPED_TRACE("cut " + std::to_string(i) + (inside ? " inside" : " after"));
+      bookCard();
+      put(marksOf(BOOK_B), get(marksOf(BOOK_A)));
+      if (!runFlow(renameInBrowser, {i, inside})) break;
+      bookMove::settle();
+      // Both names: the cut was inside the book's own rename.
+      if (!has(BOOK_A)) continue;
+      EXPECT_EQ(xpaths(BOOK_A), "/a/b");
+      if (!has(BOOK_B)) EXPECT_EQ(xpaths(BOOK_B), "/a/b");
+      if (::testing::Test::HasFailure()) return;
+    }
+  }
+}
+
+TEST_F(StoreRecovery, AKeptNoteDoesNotActOnAnotherBook) {
+  bookCard();
+  planMove(BOOK_A, BOOK_B);
+  renameBook(BOOK_A, BOOK_B);
+  fakeSd::renameFails.insert(cacheOf(BOOK_A));
+  bookMove::settle();
+  fakeSd::renameFails.clear();
+  ASSERT_TRUE(Storage.remove(BOOK_B));
+  Storage.remove(marksOf(BOOK_B).c_str());
+  put(marksOf(BOOK_A), SAVED_MARKS);
+  put(BOOK_B, "another book");
+  bookMove::settle();
+  EXPECT_EQ(xpaths(BOOK_A), "/a/b");
+  EXPECT_FALSE(has(marksOf(BOOK_B)));
+  EXPECT_FALSE(has(NOTE));
+}
+
+TEST_F(StoreRecovery, AStepThatFailsIsTriedAgain) {
+  bookCard();
+  planMove(BOOK_A, BOOK_B);
+  renameBook(BOOK_A, BOOK_B);
+  fakeSd::renameFails.insert(cacheOf(BOOK_A));
+  bookMove::settle();
+  fakeSd::renameFails.clear();
+  ASSERT_TRUE(has(NOTE));
+  bookMove::settle();
+  EXPECT_EQ(cached(BOOK_B), "cache A");
+  EXPECT_FALSE(has(NOTE));
+}
+
+TEST_F(StoreRecovery, AnOlderNoteIsFinishedBeforeTheNextOneIsWritten) {
+  bookCard();
+  planMove(BOOK_A, BOOK_B);
+  renameBook(BOOK_A, BOOK_B);
+  put(BOOK_C, "book C");
+  put(marksOf(BOOK_C), SAVED_MARKS);
+  planMove(BOOK_C, "/D.epub");
+  EXPECT_EQ(xpaths(BOOK_B), "/a/b");
+}
+
+TEST_F(StoreRecovery, ANoteWithBothBooksOrNeitherMovesNothing) {
+  for (const bool both : {true, false}) {
+    SCOPED_TRACE(both);
+    reboot();
+    bookCard();
+    planMove(BOOK_A, BOOK_B);
+    if (both) {
+      put(BOOK_B, get(BOOK_A));
+    } else {
+      ASSERT_TRUE(Storage.remove(BOOK_A));
+    }
+    bookMove::settle();
+    EXPECT_EQ(cached(BOOK_A), "cache A");
+    EXPECT_EQ(xpaths(BOOK_A), "/a/b");
+    EXPECT_FALSE(has(marksOf(BOOK_B)));
+    EXPECT_FALSE(has(NOTE));
+  }
+}
+
+// Anyone who can write the card can write a note: it must not be a way to rename or remove other files.
+TEST_F(StoreRecovery, ANoteNamingAnythingButBooksAndTheirCachesIsDropped) {
+  const std::string wifi = "/.crosspoint/wifi.json";
+  struct Hostile {
+    std::string from, to, cacheFrom, cacheTo;
+  };
+  const Hostile notes[] = {
+      {"/nothing.epub", BOOK_B, wifi, "/leak.json"},
+      {"/nothing.epub", BOOK_B, "/leak.json", wifi},
+      {"/nothing.epub", BOOK_B, wifi, "/.crosspoint/epub_2"},
+      {"/nothing.epub", BOOK_B, "/.crosspoint/epub_1", "/leak.json"},
+      {"/nothing.epub", BOOK_B, "/.crosspoint/epub_1/../wifi.json", "/.crosspoint/epub_2"},
+      {"/nothing.epub", BOOK_B, "/.crosspoint/epub_", "/.crosspoint/epub_2"},
+      {"/nothing.epub", BOOK_B, "/.crosspoint", "/.crosspoint/epub_2"},
+      {"nothing.epub", BOOK_B, "/.crosspoint/epub_1", "/.crosspoint/epub_2"},
+      {"/x/../nothing.epub", BOOK_B, "/.crosspoint/epub_1", "/.crosspoint/epub_2"},
+      {"/nothing", BOOK_B, "/.crosspoint/epub_1", "/.crosspoint/epub_2"},
+      {wifi, BOOK_B, "/.crosspoint/epub_1", "/.crosspoint/epub_2"},
+      {"/CROSSP~1/x.epub", BOOK_B, "/.crosspoint/epub_1", "/.crosspoint/epub_2"},
+  };
+  for (const Hostile& note : notes) {
+    SCOPED_TRACE(note.from + " " + note.cacheFrom + " " + note.cacheTo);
+    reboot();
+    card({{wifi.c_str(), "secret"}});
+    put(BOOK_B, "book B");
+    put("/.crosspoint", "folder");
+    put("/.crosspoint/epub_1", "cache");
+    put("/.crosspoint/epub_1/../wifi.json", "secret");
+    put("/.crosspoint/epub_", "cache");
+    JsonDocument doc;
+    doc["from"] = note.from;
+    doc["to"] = BOOK_B;
+    doc["size"] = "6";
+    doc["cacheFrom"] = note.cacheFrom;
+    doc["cacheTo"] = note.cacheTo;
+    String json;
+    serializeJson(doc, json);
+    put(NOTE, json.c_str());
+    const auto before = fakeSd::names;
+    bookMove::settle();
+    auto expected = before;
+    expected.erase(NOTE);
+    EXPECT_EQ(fakeSd::names, expected);
+  }
+}
+
+TEST_F(StoreRecovery, ANoteTooLargeToReadDoesNotBlockTheNextOne) {
+  bookCard();
+  put(NOTE, std::string(60000, ' '));
+  // Left alone, the backup would be read as the note at the next start.
+  put(std::string(NOTE) + ".bak", "{}");
+  bookMove::settle();
+  EXPECT_FALSE(has(NOTE));
+  EXPECT_FALSE(has(std::string(NOTE) + ".bak"));
+  planMove(BOOK_A, BOOK_B);
+  EXPECT_TRUE(has(NOTE));
+}
+
+TEST_F(StoreRecovery, ANoteThatCannotBeReadForNowIsKept) {
+  bookCard();
+  planMove(BOOK_A, BOOK_B);
+  renameBook(BOOK_A, BOOK_B);
+  fakeSd::readFails.insert(NOTE);
+  bookMove::settle();
+  fakeSd::readFails.clear();
+  ASSERT_TRUE(has(NOTE));
+  bookMove::settle();
+  EXPECT_EQ(xpaths(BOOK_B), "/a/b");
+}
+
+// Bookmark names drop the folders' slashes and the extension, and FAT drops case: two books' names may mean one
+// file, which a move must not remove as a copy.
+TEST_F(StoreRecovery, MovingAFileOntoItselfKeepsIt) {
+  for (const char* to : {PATH, "/.crosspoint/SETTINGS.json"}) {
+    card({{PATH, OLD}});
+    bool moved = true;
+    EXPECT_TRUE(PersistableStoreBase::moveDocFile(PATH, to, moved));
+    EXPECT_FALSE(moved);
+    EXPECT_EQ(get(PATH), OLD);
   }
 }
 }  // namespace

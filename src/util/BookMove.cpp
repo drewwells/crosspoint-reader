@@ -1,0 +1,141 @@
+#include "BookMove.h"
+
+#include <ArduinoJson.h>
+#include <CutRename.h>
+#include <FsHelpers.h>
+#include <HalStorage.h>
+#include <Logging.h>
+#include <PersistableStore.h>
+
+#include <cstring>
+
+#include "../network/ProtectedPaths.h"
+#include "BookmarkUtil.h"
+
+namespace {
+constexpr char NOTE[] = "/.crosspoint/bookmove.json";
+constexpr char NOTE_BACKUP[] = "/.crosspoint/bookmove.json.bak";
+
+// SDCardManager::readFile() reads no larger file.
+constexpr uint64_t READ_LIMIT = 50000;
+
+// The note is a file on the card, which something else may have written: settle() renames and removes only what
+// these accept.
+bool isBookPath(const std::string& path) {
+  if (path.empty() || path.front() != '/') return false;
+  const std::string closed = path + '/';
+  for (const char* part : {"//", "/./", "/../"}) {
+    if (closed.find(part) != std::string::npos) return false;
+  }
+  return (FsHelpers::hasReflowableBookExtension(path) || FsHelpers::hasXtcExtension(path)) &&
+         !protectedpaths::isSensitivePath(path.c_str());
+}
+
+// A book's cache folder as Epub and Xtc name it: nothing but digits and '_' after the prefix.
+bool isCacheFolder(const std::string& path) {
+  for (const char* prefix : {"/.crosspoint/epub_", "/.crosspoint/xtc_", "/.crosspoint/txt_"}) {
+    const size_t length = strlen(prefix);
+    if (path.compare(0, length, prefix) == 0) {
+      return path.size() > length && path.find_first_not_of("0123456789_", length) == std::string::npos;
+    }
+  }
+  return false;
+}
+
+// Tells the noted book from another one put at its path later. Not the modification time: on exFAT a rename
+// changes it. Empty: the book could not be opened.
+std::string bookSize(const std::string& path) {
+  HalFile book = Storage.open(path.c_str());
+  if (!book) return "";
+  return std::to_string(book.fileSize64());
+}
+
+void forget() {
+  if (!cutRename::park(NOTE)) return;
+  // The backup first: left alone, it would be read as the note.
+  if (Storage.exists(NOTE_BACKUP)) Storage.remove(NOTE_BACKUP);
+  if (Storage.exists(NOTE)) Storage.remove(NOTE);
+}
+}  // namespace
+
+void bookMove::plan(const std::string& from, const std::string& to, const bool hasBookmarks,
+                    const std::string& cacheFrom, const std::string& cacheTo) {
+  settle();
+  // Noted only if the new place is free for it: settle() moves things back too, and must never take what was
+  // already there.
+  bool bookmarks = false;
+  if (hasBookmarks) {
+    const std::string old = BookmarkUtil::getBookmarkPath(from);
+    bookmarks = PersistableStoreBase::docFileExists(old) &&
+                PersistableStoreBase::canMoveDocFile(old, BookmarkUtil::getBookmarkPath(to));
+  }
+  // The target already holds a copy: moving back must leave that one.
+  const bool keep = bookmarks && PersistableStoreBase::docFileExists(BookmarkUtil::getBookmarkPath(to));
+  const bool cache = !cacheFrom.empty() && Storage.exists(cacheFrom.c_str()) && !Storage.exists(cacheTo.c_str());
+  if (!bookmarks && !cache) return;
+
+  JsonDocument doc;
+  doc["from"] = from;
+  doc["to"] = to;
+  doc["size"] = bookSize(from);
+  doc["keep"] = keep;
+  doc["bookmarks"] = bookmarks;
+  if (cache) {
+    doc["cacheFrom"] = cacheFrom;
+    doc["cacheTo"] = cacheTo;
+  }
+  // The rename goes on without the note: it is only needed if the power is cut.
+  if (!PersistableStoreBase::writeDocToFile(NOTE, doc)) LOG_ERR("MOVE", "Could not note the move of %s", from.c_str());
+}
+
+void bookMove::settle() {
+  if (!Storage.exists(NOTE) && !Storage.exists(NOTE_BACKUP)) return;
+  JsonDocument doc;
+  if (!PersistableStoreBase::readDocFromFile(NOTE, doc)) {
+    // A note too large to read could never be replaced either. Any other failed read may work later.
+    HalFile note = Storage.open(NOTE);
+    if (!note || note.fileSize64() <= READ_LIMIT) return;
+    note.close();
+    forget();
+    return;
+  }
+  const std::string from = doc["from"] | "";
+  const std::string to = doc["to"] | "";
+  const std::string cacheFrom = doc["cacheFrom"] | "";
+  const std::string cacheTo = doc["cacheTo"] | "";
+  if (!isBookPath(from) || !isBookPath(to) ||
+      ((!cacheFrom.empty() || !cacheTo.empty()) && (!isCacheFolder(cacheFrom) || !isCacheFolder(cacheTo)))) {
+    LOG_ERR("MOVE", "Dropping a note that names something else than a book");
+    forget();
+    return;
+  }
+  const bool atTo = Storage.exists(to.c_str());
+  // Both or neither: nothing says where things belong, so they stay.
+  if (atTo != Storage.exists(from.c_str())) {
+    const std::string found = bookSize(atTo ? to : from);
+    if (found.empty()) return;
+    if (found != (doc["size"] | "")) {
+      LOG_ERR("MOVE", "Another book is there now, dropping the note about %s", from.c_str());
+      forget();
+      return;
+    }
+    const std::string& cache = atTo ? cacheFrom : cacheTo;
+    const std::string& cacheTarget = atTo ? cacheTo : cacheFrom;
+    bool done = true;
+    if (!cache.empty() && Storage.exists(cache.c_str()) && !Storage.exists(cacheTarget.c_str())) {
+      done = Storage.rename(cache.c_str(), cacheTarget.c_str());
+    }
+    if (doc["bookmarks"] | false) {
+      bool moved = false;
+      done = PersistableStoreBase::moveDocFile(BookmarkUtil::getBookmarkPath(atTo ? from : to),
+                                               BookmarkUtil::getBookmarkPath(atTo ? to : from), moved,
+                                               !atTo && (doc["keep"] | false)) &&
+             done;
+    }
+    if (!done) {
+      LOG_ERR("MOVE", "Could not finish the move of %s, trying again at the next start", from.c_str());
+      return;
+    }
+  }
+  forget();
+}

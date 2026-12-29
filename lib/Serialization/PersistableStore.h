@@ -61,9 +61,15 @@ class PersistableStoreBase {
   // still be saved. Only after canReplace() was true before that read.
   static void forgetFailedRead(const char* path);
 
+  // The file or its .bak is there.
+  static bool docFileExists(const std::string& path);
+
+  // The target of moveDocFile() is free, or holds what `from` holds (a move the power cut).
+  static bool canMoveDocFile(const std::string& from, const std::string& to);
+
   // Moves a JSON file, with what only its .bak still holds. False, with nothing moved: the target is taken,
-  // or the card did not allow it. `moved`: there was something to move.
-  static bool moveDocFile(const std::string& from, const std::string& to, bool& moved);
+  // or the card did not allow it. `moved`: there was something to move. keepFrom: `from` stays, only copied.
+  static bool moveDocFile(const std::string& from, const std::string& to, bool& moved, bool keepFrom = false);
 
  protected:
   /**

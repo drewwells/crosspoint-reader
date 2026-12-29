@@ -13,6 +13,14 @@ TEST(ProtectedPaths, CredentialStoresAreSensitive) {
   EXPECT_TRUE(isSensitivePath("/.CrossPoint/WIFI.json"));
 }
 
+TEST(ProtectedPaths, TheBookMoveNoteIsSensitive) {
+  for (const char* suffix : {"", ".bak", ".tmp", ".cut0"}) {
+    const std::string path = std::string("/.crosspoint/bookmove.json") + suffix;
+    EXPECT_TRUE(isSensitivePath(path.c_str())) << path;
+    EXPECT_FALSE(isPluginPath(path)) << path;
+  }
+}
+
 TEST(ProtectedPaths, SpellingVariantsCannotDodgeTheMatch) {
   EXPECT_TRUE(isSensitivePath("/.crosspoint/./wifi.json"));
   EXPECT_TRUE(isSensitivePath("//.crosspoint//wifi.json"));

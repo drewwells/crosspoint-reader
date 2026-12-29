@@ -24,6 +24,7 @@
 #include "fontIds.h"
 #include "sync/AutoSync.h"
 #include "util/BookCacheUtils.h"
+#include "util/BookMove.h"
 #include "util/BookmarkUtil.h"
 
 namespace fui = freeink::ui;
@@ -62,9 +63,10 @@ void rollBackStatePath(const std::string& oldPath, const std::string& newPath, c
   }
 }
 
-void rollBackBookmarks(const std::string& oldPath, const std::string& newPath, const bool moved) {
+// keep: newPath had the bookmarks before the rename, so they stay there too.
+void rollBackBookmarks(const std::string& oldPath, const std::string& newPath, const bool moved, const bool keep) {
   bool restored = false;
-  if (moved && !PersistableStoreBase::moveDocFile(newPath, oldPath, restored)) {
+  if (moved && !PersistableStoreBase::moveDocFile(newPath, oldPath, restored, keep)) {
     LOG_ERR("FileBrowser", "Failed to move bookmarks back: %s -> %s", newPath.c_str(), oldPath.c_str());
   }
 }
@@ -512,18 +514,26 @@ void FileBrowserActivity::renameSelectedFile(const std::string& oldPath, const s
   const std::string newBookmarkPath = hasBookmarks ? BookmarkUtil::getBookmarkPath(newPath) : "";
   bool cacheMoved = false;
   bool bookmarksMoved = false;
-  if (!moveStatePath(oldCachePath, newCachePath, cacheMoved)) return;
+  bookMove::plan(oldPath, newPath, hasBookmarks, oldCachePath, newCachePath);
+  const bool targetHadBookmarks = hasBookmarks && PersistableStoreBase::docFileExists(newBookmarkPath);
+  if (!moveStatePath(oldCachePath, newCachePath, cacheMoved)) {
+    bookMove::settle();
+    return;
+  }
   if (hasBookmarks && !PersistableStoreBase::moveDocFile(oldBookmarkPath, newBookmarkPath, bookmarksMoved)) {
     LOG_ERR("FileBrowser", "Failed to move bookmarks: %s -> %s", oldBookmarkPath.c_str(), newBookmarkPath.c_str());
     rollBackStatePath(oldCachePath, newCachePath, cacheMoved);
+    bookMove::settle();
     return;
   }
   if (!ClippingStore::moveBook(oldPath, newPath)) {
     LOG_ERR("FileBrowser", "Failed to rename file: %s -> %s", oldPath.c_str(), newPath.c_str());
-    rollBackBookmarks(oldBookmarkPath, newBookmarkPath, bookmarksMoved);
+    rollBackBookmarks(oldBookmarkPath, newBookmarkPath, bookmarksMoved, targetHadBookmarks);
     rollBackStatePath(oldCachePath, newCachePath, cacheMoved);
+    bookMove::settle();
     return;
   }
+  bookMove::settle();
 
   autosync::bookMoved(oldPath, newPath);
   sleepImageChanged(newPath.c_str());

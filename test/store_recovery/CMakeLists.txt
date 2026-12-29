@@ -9,9 +9,11 @@ add_executable(StoreRecoveryTest
   StoreRecoveryTest.cpp
   ${REPO_ROOT}/lib/Serialization/CutRename.cpp
   ${REPO_ROOT}/lib/Serialization/PersistableStore.cpp
+  ${REPO_ROOT}/src/util/BookMove.cpp
   ${REPO_ROOT}/src/util/BookmarkFile.cpp
   ${REPO_ROOT}/src/util/BookmarkUtil.cpp
   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
+  ${REPO_ROOT}/lib/FsHelpers/FsHelpers.cpp
   ${SD_CARD_DIR}/src/SDCardManager.cpp
 )
 target_include_directories(StoreRecoveryTest PRIVATE
@@ -20,6 +22,7 @@ target_include_directories(StoreRecoveryTest PRIVATE
   ${SD_CARD_DIR}/include
   ${REPO_ROOT}/lib/Serialization
   ${REPO_ROOT}/lib/Utf8
+  ${REPO_ROOT}/lib/FsHelpers
   ${REPO_ROOT}/src
 )
 target_include_directories(StoreRecoveryTest SYSTEM PRIVATE ${arduinojson_SOURCE_DIR}/src)

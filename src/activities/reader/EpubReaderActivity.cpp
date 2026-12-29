@@ -65,6 +65,7 @@
 #include "fontIds.h"
 #include "network/WifiService.h"
 #include "sync/SyncEngine.h"
+#include "util/BookMove.h"
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
 #include "util/ScreenshotUtil.h"
@@ -177,7 +178,10 @@ std::string buildReadFolderDestination(const std::string& srcPath) {
 void moveFinishedBookToReadFolder(const std::string& srcPath, const std::string& dstPath,
                                   const std::string& oldCachePath) {
   LOG_INF("ERS", "Moving finished epub: %s -> %s", srcPath.c_str(), dstPath.c_str());
+  const std::string newCachePath = Epub::makeCachePath(dstPath, "/.crosspoint", srcPath);
+  bookMove::plan(srcPath, dstPath, true, oldCachePath, newCachePath);
   if (!ClippingStore::moveBook(srcPath, dstPath)) {
+    bookMove::settle();
     LOG_ERR("ERS", "Failed to move finished book and clippings to '/Read' folder");
     return;
   }
@@ -198,10 +202,10 @@ void moveFinishedBookToReadFolder(const std::string& srcPath, const std::string&
     if (!Storage.rename(dstPath.c_str(), srcPath.c_str())) {
       LOG_ERR("ERS", "Failed to restore epub after sidecar move failure: %s -> %s", dstPath.c_str(), srcPath.c_str());
     }
+    bookMove::settle();
     return;
   }
 
-  const std::string newCachePath = Epub::makeCachePath(dstPath, "/.crosspoint", dstPath);
   bool cacheMoved = false;
   if (!oldCachePath.empty() && Storage.exists(oldCachePath.c_str())) {
     cacheMoved = Storage.rename(oldCachePath.c_str(), newCachePath.c_str());
@@ -217,6 +221,9 @@ void moveFinishedBookToReadFolder(const std::string& srcPath, const std::string&
   if (bool moved; !PersistableStoreBase::moveDocFile(oldBookmarkPath, newBookmarkPath, moved)) {
     LOG_ERR("ERS", "Failed to move bookmarks %s -> %s (non-fatal)", oldBookmarkPath.c_str(), newBookmarkPath.c_str());
   }
+  bookMove::settle();
+  // settle() may have moved the cache after the rename above failed.
+  cacheMoved = cacheMoved || (!Storage.exists(oldCachePath.c_str()) && Storage.exists(newCachePath.c_str()));
 
   RECENT_BOOKS.updatePath(srcPath, dstPath, oldCachePath, cacheMoved ? newCachePath : oldCachePath);
   syncEngine::sleepBookMoved(srcPath, dstPath);

@@ -3,6 +3,7 @@
 #include <HalStorage.h>
 #include <Logging.h>
 #include <ObfuscationUtils.h>
+#include <strings.h>
 
 #include <algorithm>
 #include <cstring>
@@ -101,21 +102,42 @@ bool PersistableStoreBase::readDocFromFile(const char* path, JsonDocument& doc) 
   return true;
 }
 
-bool PersistableStoreBase::moveDocFile(const std::string& from, const std::string& to, bool& moved) {
+bool PersistableStoreBase::docFileExists(const std::string& path) {
+  return Storage.exists(path.c_str()) || Storage.exists((path + ".bak").c_str());
+}
+
+bool PersistableStoreBase::canMoveDocFile(const std::string& from, const std::string& to) {
+  // FAT ignores case: these are one file.
+  if (strcasecmp(from.c_str(), to.c_str()) == 0) return true;
+  if (!docFileExists(to)) return true;
+  // A move the power cut leaves two equal copies. Anything else at the target belongs to someone else.
+  JsonDocument doc, there;
+  return readDocFromFile(from.c_str(), doc) && readDocFromFile(to.c_str(), there) &&
+         doc.as<JsonVariantConst>() == there.as<JsonVariantConst>();
+}
+
+bool PersistableStoreBase::moveDocFile(const std::string& from, const std::string& to, bool& moved,
+                                       const bool keepFrom) {
   moved = false;
   const std::string backup = from + ".bak";
-  if (!Storage.exists(from.c_str()) && !Storage.exists(backup.c_str())) return true;
-  if (Storage.exists(to.c_str()) || Storage.exists((to + ".bak").c_str())) return false;
+  if (!docFileExists(from)) return true;
+  if (strcasecmp(from.c_str(), to.c_str()) == 0) return true;
+  if (!canMoveDocFile(from, to)) return false;
+  const bool copied = docFileExists(to);
   // Copied, not renamed: a rename the power cuts leaves one chain under both paths, and a later save at
   // either takes it from the other.
   JsonDocument doc;
   // A damaged file holds nothing to take along and stays. An unreadable one may, so nothing moves.
   if (!readDocFromFile(from.c_str(), doc)) return canReplace(from.c_str());
-  if (!writeDocToFile(to.c_str(), doc)) return false;
+  if (!copied && !writeDocToFile(to.c_str(), doc)) return false;
+  if (keepFrom) {
+    moved = true;
+    return true;
+  }
   // The old path must keep nothing a later book would load.
   if (!cutRename::park(from.c_str()) || (Storage.exists(backup.c_str()) && !Storage.remove(backup.c_str())) ||
       (Storage.exists(from.c_str()) && !Storage.remove(from.c_str()))) {
-    Storage.remove(to.c_str());
+    if (!copied) Storage.remove(to.c_str());
     return false;
   }
   moved = true;

@@ -57,6 +57,10 @@ class PersistableStoreBase {
   // holds is not the file's.
   static bool canReplace(const char* path);
 
+  // For a read that filled nothing the caller saves from: undoes its refusal, so what was loaded before may
+  // still be saved. Only after canReplace() was true before that read.
+  static void forgetFailedRead(const char* path);
+
   // Moves a JSON file, with what only its .bak still holds. False, with nothing moved: the target is taken,
   // or the card did not allow it. `moved`: there was something to move.
   static bool moveDocFile(const std::string& from, const std::string& to, bool& moved);

@@ -28,6 +28,18 @@ Compare compareFiles(const char* path, const char* other) {
   }
   return Compare::Same;
 }
+
+// Renames `file` to <base>.cut<N>, which frees nothing.
+bool setAside(const char* file, const char* base) {
+  std::string parked;
+  for (int n = 0; n < 100; ++n) {
+    parked = std::string(base) + ".cut" + std::to_string(n);
+    if (!Storage.exists(parked.c_str())) break;
+  }
+  if (Storage.rename(file, parked.c_str())) return true;
+  LOG_ERR("CUT", "Could not set %s aside", file);
+  return false;
+}
 }  // namespace
 
 bool park(const char* path) {
@@ -38,17 +50,14 @@ bool park(const char* path) {
     const Compare compared = compareFiles(path, spare.c_str());
     if (compared == Compare::Differ) continue;
     if (compared == Compare::Unknown) return false;
-    std::string parked;
-    for (int n = 0; n < 100; ++n) {
-      parked = std::string(path) + ".cut" + std::to_string(n);
-      if (!Storage.exists(parked.c_str())) break;
-    }
-    if (!Storage.rename(spare.c_str(), parked.c_str())) {
-      LOG_ERR("CUT", "Could not set %s aside", spare.c_str());
-      return false;
-    }
+    // Named after `path`, not after the spare.
+    if (!setAside(spare.c_str(), path)) return false;
   }
   return true;
+}
+
+bool setAsideCopy(const char* path, const char* copy) {
+  return compareFiles(path, copy) == Compare::Same && setAside(copy, copy);
 }
 
 }  // namespace cutRename

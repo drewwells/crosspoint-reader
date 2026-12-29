@@ -667,6 +667,31 @@ bool ClippingStore::deleteForFilePath(const std::string& filePath, const std::st
   return ok;
 }
 
+bool ClippingStore::canMoveStores(const std::string& from, const std::string& to) {
+  const std::string source = storeFilePathForBook(from, "epub");
+  if (source == storeFilePathForBook(to, "epub")) return false;
+  const bool any = std::any_of(std::begin(STORE_SUFFIXES), std::end(STORE_SUFFIXES),
+                               [&](const char* suffix) { return Storage.exists((source + suffix).c_str()); });
+  return any && moveStoreFiles(from, to, MovePhase::Check);
+}
+
+bool ClippingStore::moveStores(const std::string& from, const std::string& to) {
+  const std::string source = storeFilePathForBook(from, "epub");
+  const std::string target = storeFilePathForBook(to, "epub");
+  if (source == target) return true;
+  bool all = true;
+  for (const char* suffix : STORE_SUFFIXES) {
+    const std::string oldPath = source + suffix;
+    const std::string newPath = target + suffix;
+    if (!Storage.exists(oldPath.c_str())) continue;
+    const bool done = Storage.exists(newPath.c_str()) ? cutRename::setAsideCopy(newPath.c_str(), oldPath.c_str())
+                                                      : Storage.rename(oldPath.c_str(), newPath.c_str());
+    if (!done) LOG_ERR("CLIP", "Clipping state stays at %s", oldPath.c_str());
+    all = all && done;
+  }
+  return all;
+}
+
 bool ClippingStore::moveBook(const std::string& from, const std::string& to) {
   if (from == to) return true;
   if (Storage.exists(to.c_str())) return false;

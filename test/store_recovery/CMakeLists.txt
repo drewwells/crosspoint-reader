@@ -8,6 +8,7 @@ set(SD_CARD_DIR ${REPO_ROOT}/freeink-sdk/libs/hardware/SDCardManager)
 add_executable(StoreRecoveryTest
   StoreRecoveryTest.cpp
   ${REPO_ROOT}/lib/Serialization/CutRename.cpp
+  ${REPO_ROOT}/src/ClippingStore.cpp
   ${REPO_ROOT}/lib/Serialization/PersistableStore.cpp
   ${REPO_ROOT}/src/util/BookMove.cpp
   ${REPO_ROOT}/src/util/BookmarkFile.cpp
@@ -23,7 +24,9 @@ target_include_directories(StoreRecoveryTest PRIVATE
   ${REPO_ROOT}/lib/Serialization
   ${REPO_ROOT}/lib/Utf8
   ${REPO_ROOT}/lib/FsHelpers
+  ${REPO_ROOT}/lib/Memory
   ${REPO_ROOT}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../clipping_store/stubs
 )
 target_include_directories(StoreRecoveryTest SYSTEM PRIVATE ${arduinojson_SOURCE_DIR}/src)
 target_compile_options(StoreRecoveryTest PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/stubs/JsonString.h)

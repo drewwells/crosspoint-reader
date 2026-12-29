@@ -1,3 +1,4 @@
+#include <ClippingStore.h>
 #include <HalStorage.h>
 #include <PersistableStore.h>
 #include <gtest/gtest.h>
@@ -512,8 +513,7 @@ void renameInBrowser(const std::string& from, const std::string& to) {
   }
   const bool keep = PersistableStoreBase::docFileExists(marksOf(to));
   bool moved = false;
-  if (!PersistableStoreBase::moveDocFile(marksOf(from), marksOf(to), moved) ||
-      !Storage.rename(from.c_str(), to.c_str())) {
+  if (!PersistableStoreBase::moveDocFile(marksOf(from), marksOf(to), moved) || !ClippingStore::moveBook(from, to)) {
     if (moved) PersistableStoreBase::moveDocFile(marksOf(to), marksOf(from), moved, keep);
     if (cacheMoved) Storage.rename(newCache.c_str(), oldCache.c_str());
   }
@@ -522,7 +522,7 @@ void renameInBrowser(const std::string& from, const std::string& to) {
 
 void moveToReadFolder(const std::string& from, const std::string& to) {
   bookMove::plan(from, to, true, cacheOf(from), cacheOf(to));
-  if (Storage.rename(from.c_str(), to.c_str()) && Storage.exists(cacheOf(from).c_str())) {
+  if (ClippingStore::moveBook(from, to) && Storage.exists(cacheOf(from).c_str())) {
     Storage.rename(cacheOf(from).c_str(), cacheOf(to).c_str());
   }
   bool moved = false;
@@ -544,20 +544,45 @@ std::string xpaths(const std::string& book) {
   return all;
 }
 
-// The book keeps its bookmarks and cache, takes a new bookmark, and another file is untouched.
+std::string clipsOf(const std::string& book) {
+  return "/.crosspoint/clippings/epub_" + std::to_string(std::hash<std::string>{}(book)) + ".bin";
+}
+
+bool highlight(const std::string& book, const std::string& text) {
+  ClippingStore store;
+  return store.loadForBook(book, "Book", "Author", "epub") &&
+         store.addClipping(0, 0, 0, 1, 0, 0, 1, "Chapter", 0, text, 1, 0, 3) == ClippingStore::AddResult::Added;
+}
+
+std::string highlights(const std::string& book) {
+  ClippingStore store;
+  if (!store.loadForBook(book, "Book", "Author", "epub")) return "unreadable";
+  std::string all, text;
+  for (size_t i = 0; i < store.clippingCount(); ++i) {
+    all += store.readClippingText(i, text) ? text : "?";
+  }
+  return all;
+}
+
+// The book keeps its bookmarks, highlights and cache, takes a new one of each, and another file is untouched.
 void expectBookWhole(const std::string& book, const std::string& expected) {
   SCOPED_TRACE(book);
   ASSERT_TRUE(has(book));
   EXPECT_EQ(xpaths(book), expected);
   EXPECT_EQ(cached(book), "cache A");
+  EXPECT_EQ(highlights(book), "onetwo");
+  EXPECT_EQ(has(clipsOf(book) + ".deleted") ? get(clipsOf(book) + ".deleted") : "", "deletions");
+  ASSERT_TRUE(highlight(book, "three"));
   auto list = marks(book);
   list.push_back({"/new", "", "", 0.5f});
   ASSERT_TRUE(BookmarkFile::save(book, list));
   writeOtherFiles();
   EXPECT_EQ(xpaths(book), expected + "/new");
+  EXPECT_EQ(highlights(book), "onetwothree");
   for (const char* other : {BOOK_A, BOOK_B, BOOK_C}) {
     if (book != other) {
       EXPECT_EQ(xpaths(other), "") << other;
+      EXPECT_EQ(highlights(other), "") << other;
     }
   }
 }
@@ -567,6 +592,11 @@ void bookCard() {
   put(BOOK_A, "book A");
   put(cacheOf(BOOK_A), "cache A");
   put(marksOf(BOOK_A), R"({"bookmarks":[{"xpath":"/a"},{"xpath":"/b"}]})");
+  ASSERT_TRUE(highlight(BOOK_A, "one"));
+  ASSERT_TRUE(highlight(BOOK_A, "two"));
+  // The other files a book's highlights may have: each is moved by its own rename.
+  put(clipsOf(BOOK_A) + ".deleted", "deletions");
+  put(clipsOf(BOOK_A) + ".migrate.bak", "migrated");
 }
 
 bool runFlow(const Flow flow, const Cut cut) {
@@ -603,11 +633,13 @@ void checkAfterStart(const std::string& next) {
   // A cut inside the book's own rename leaves both names on one chain: nothing may be removed then.
   if (has(BOOK_A) && has(BOOK_B)) {
     EXPECT_EQ(xpaths(BOOK_A) + xpaths(BOOK_B), "/a/b");
+    EXPECT_EQ(highlights(BOOK_A) + highlights(BOOK_B), "onetwo");
     return;
   }
   ASSERT_TRUE(has(BOOK_A) || has(BOOK_B));
   const std::string at = has(BOOK_A) ? BOOK_A : BOOK_B;
   EXPECT_EQ(xpaths(at), "/a/b");
+  EXPECT_EQ(highlights(at), "onetwo");
   if (next != at) {
     // A cut inside the cache folder's rename leaves two names for it, which nothing here may remove.
     if (has(cacheOf(at)) && has(cacheOf(next))) return;
@@ -681,6 +713,50 @@ TEST_F(StoreRecovery, BookmarksOfAnotherBookAtTheTargetStopTheRenameAndStay) {
       if (::testing::Test::HasFailure()) return;
     }
   }
+}
+
+TEST_F(StoreRecovery, HighlightsOfAnotherBookAtTheTargetStopTheRenameAndStay) {
+  for (const bool inside : {false, true}) {
+    for (unsigned i = 0;; ++i) {
+      SCOPED_TRACE(i);
+      bookCard();
+      ASSERT_TRUE(highlight(BOOK_B, "theirs"));
+      const std::string theirs = get(clipsOf(BOOK_B));
+      const bool wasCut = runFlow(renameInBrowser, {i, inside});
+      bookMove::settle();
+      EXPECT_TRUE(has(BOOK_A));
+      EXPECT_EQ(highlights(BOOK_A), "onetwo");
+      EXPECT_EQ(get(clipsOf(BOOK_B)), theirs);
+      EXPECT_FALSE(has(clipsOf(BOOK_B) + ".deleted"));
+      if (i > 0 && !wasCut) break;
+      if (::testing::Test::HasFailure()) return;
+    }
+  }
+}
+
+// Also a file this book has none of, which a move back could otherwise take along.
+TEST_F(StoreRecovery, ALoneBackupOfAnotherBooksHighlightsStaysWhereItIs) {
+  bookCard();
+  put(clipsOf(BOOK_B) + ".bak", "theirs");
+  renameInBrowser(BOOK_A, BOOK_B);
+  EXPECT_TRUE(has(BOOK_A));
+  EXPECT_EQ(get(clipsOf(BOOK_B) + ".bak"), "theirs");
+  EXPECT_FALSE(has(clipsOf(BOOK_A) + ".bak"));
+}
+
+// Under two paths, only an equal file may be set aside. Nothing is removed.
+TEST_F(StoreRecovery, HighlightsThatDifferUnderBothPathsBothStay) {
+  card({});
+  put(clipsOf(BOOK_A), "mine");
+  put(clipsOf(BOOK_B), "other");
+  EXPECT_FALSE(ClippingStore::moveStores(BOOK_B, BOOK_A));
+  EXPECT_EQ(get(clipsOf(BOOK_A)), "mine");
+  EXPECT_EQ(get(clipsOf(BOOK_B)), "other");
+  put(clipsOf(BOOK_B), "mine");
+  EXPECT_TRUE(ClippingStore::moveStores(BOOK_B, BOOK_A));
+  EXPECT_EQ(get(clipsOf(BOOK_A)), "mine");
+  EXPECT_EQ(get(clipsOf(BOOK_B) + ".cut0"), "mine");
+  EXPECT_FALSE(has(clipsOf(BOOK_B)));
 }
 
 constexpr char NOTE[] = "/.crosspoint/bookmove.json";

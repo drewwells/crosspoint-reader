@@ -3,16 +3,43 @@
 #include <SDCardManager.h>
 
 #include <cstdint>
+#include <string>
 
+inline constexpr int O_WRONLY = 8, O_APPEND = 16;
+
+// Files are written from their start to their end; only that is modelled.
 class HalFile {
  public:
   FsFile file;
+  size_t pos = 0;
+  explicit operator bool() const { return static_cast<bool>(file); }
+  bool isDirectory() const { return false; }
+  bool close() { return file.close(); }
+  void flush() {}
+  HalFile openNextFile() { return {}; }
+  size_t getName(char*, size_t) const { return 0; }
   size_t fileSize() const { return static_cast<size_t>(file.fileSize()); }
   size_t size() const { return fileSize(); }
   uint64_t fileSize64() const { return file.fileSize(); }
-  explicit operator bool() const { return static_cast<bool>(file); }
-  bool close() { return file.close(); }
-  int read(void* destination, size_t count) { return file.read(destination, count); }
+  size_t position() const { return pos; }
+  int available() const { return static_cast<int>(fileSize() - pos); }
+  bool seek(size_t offset) {
+    if (offset > fileSize()) return false;
+    pos = offset;
+    return file.seek(offset);
+  }
+  bool seekCur(size_t offset) { return seek(pos + offset); }
+  bool truncate(size_t) { return false; }
+  int read(void* destination, size_t count) {
+    const int got = file.read(destination, count);
+    if (got > 0) pos += got;
+    return got;
+  }
+  size_t write(const void* data, size_t count) {
+    if (count == 0) return 0;
+    pos += count;
+    return file.write(data, count);
+  }
 };
 
 class HalStorage {
@@ -32,7 +59,11 @@ class HalStorage {
     return card.openFileForWrite(module, path, file.file);
   }
   bool openFileForRead(const char* module, const char* path, HalFile& file) {
+    file.pos = 0;
     return card.openFileForRead(module, path, file.file);
+  }
+  bool openFileForRead(const char* module, const std::string& path, HalFile& file) {
+    return openFileForRead(module, path.c_str(), file);
   }
   HalFile open(const char* path, int flags = O_RDONLY) {
     HalFile file;

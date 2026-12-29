@@ -9,6 +9,7 @@
 
 #include <cstring>
 
+#include "../ClippingStore.h"
 #include "../network/ProtectedPaths.h"
 #include "BookmarkUtil.h"
 
@@ -72,7 +73,8 @@ void bookMove::plan(const std::string& from, const std::string& to, const bool h
   // The target already holds a copy: moving back must leave that one.
   const bool keep = bookmarks && PersistableStoreBase::docFileExists(BookmarkUtil::getBookmarkPath(to));
   const bool cache = !cacheFrom.empty() && Storage.exists(cacheFrom.c_str()) && !Storage.exists(cacheTo.c_str());
-  if (!bookmarks && !cache) return;
+  const bool highlights = ClippingStore::canMoveStores(from, to);
+  if (!bookmarks && !cache && !highlights) return;
 
   JsonDocument doc;
   doc["from"] = from;
@@ -80,6 +82,7 @@ void bookMove::plan(const std::string& from, const std::string& to, const bool h
   doc["size"] = bookSize(from);
   doc["keep"] = keep;
   doc["bookmarks"] = bookmarks;
+  doc["highlights"] = highlights;
   if (cache) {
     doc["cacheFrom"] = cacheFrom;
     doc["cacheTo"] = cacheTo;
@@ -132,6 +135,7 @@ void bookMove::settle() {
                                                !atTo && (doc["keep"] | false)) &&
              done;
     }
+    if (doc["highlights"] | false) done = ClippingStore::moveStores(atTo ? from : to, atTo ? to : from) && done;
     if (!done) {
       LOG_ERR("MOVE", "Could not finish the move of %s, trying again at the next start", from.c_str());
       return;

@@ -79,6 +79,12 @@ class ClippingStore {
   // Move a book or folder together with its clipping stores and deletion journals.
   static bool moveBook(const std::string& from, const std::string& to);
 
+  // For a book's stores a power cut left behind (see BookMove). canMoveStores: `from` has some and `to` none.
+  static bool canMoveStores(const std::string& from, const std::string& to);
+  // Takes what is under `from` to `to`. Where a cut left a file under both, the one under `from` is set aside.
+  // False: something stayed because the two differ, or the card did not allow it.
+  static bool moveStores(const std::string& from, const std::string& to);
+
  private:
   static ClippingStore instance;
 

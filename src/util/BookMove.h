@@ -1,8 +1,8 @@
 #pragma once
 #include <string>
 
-// What a book keeps under its path (bookmarks, reading cache) is moved apart from the book. The move is noted
-// on the card first, so that a power cut between the steps cannot leave the two in different places.
+// What a book keeps under its path (bookmarks, highlights, reading cache) is moved apart from the book. The move is
+// noted on the card first, so that a power cut between the steps cannot leave the two in different places.
 namespace bookMove {
 
 // Call before a book is renamed or moved. The cache paths are the folder it has and the one it will get.

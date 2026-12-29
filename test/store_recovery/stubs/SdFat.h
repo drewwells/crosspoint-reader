@@ -108,6 +108,16 @@ class FsFile {
   }
   FsFile openNextFile() { return FsFile(); }
   size_t getName(char*, size_t) const { return 0; }
+  bool seek(size_t offset) {
+    cursor_ = offset;
+    return true;
+  }
+  size_t write(const void* data, size_t count) {
+    ++fakeSd::mutation;
+    fakeSd::append(path_, static_cast<const char*>(data), count);
+    fakeSd::afterMutation();
+    return count;
+  }
   size_t print(const String& text) {
     ++fakeSd::mutation;
     fakeSd::append(path_, text.data(), text.size());

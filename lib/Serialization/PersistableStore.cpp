@@ -35,6 +35,8 @@ bool PersistableStoreBase::canReplace(const char* path) {
   return !isUnread(path) || (!Storage.exists(path) && !Storage.exists((std::string(path) + ".bak").c_str()));
 }
 
+void PersistableStoreBase::forgetFailedRead(const char* path) { setUnread(path, false); }
+
 bool PersistableStoreBase::writeDocToFile(const char* path, const JsonDocument& doc) {
   if (!canReplace(path)) {
     LOG_ERR("PERSIST", "Not saving over %s: it could not be read", path);

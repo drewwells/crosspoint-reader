@@ -294,6 +294,7 @@ TEST_F(StoreRecovery, BookmarksThatCouldNotBeLoadedAreNotSavedOver) {
   fakeSd::readFails.clear();
   list.push_back({"/c", "", "", 0.5f});
   EXPECT_FALSE(BookmarkFile::save(book, list));
+  EXPECT_FALSE(BookmarkFile::save(book, list));  // a refusal does not clear the way for the next try
   EXPECT_EQ(get(path), two);
   // Loaded again, the list holds the others and may be saved.
   ASSERT_TRUE(BookmarkFile::load(book, list));
@@ -301,6 +302,36 @@ TEST_F(StoreRecovery, BookmarksThatCouldNotBeLoadedAreNotSavedOver) {
   EXPECT_TRUE(BookmarkFile::save(book, list));
   ASSERT_TRUE(BookmarkFile::load(book, list));
   EXPECT_EQ(list.size(), 3u);
+}
+
+// The list was loaded; only the read inside one save fails. The next change saves it, the failed one included.
+TEST_F(StoreRecovery, AReadErrorInsideABookmarkSaveDoesNotBlockLaterOnes) {
+  const std::string book = "/book.epub";
+  const std::string path = BookmarkUtil::getBookmarkPath(book);
+  card({});
+  put(path, R"({"acct":"me","bookmarks":[{"xpath":"/a"},{"xpath":"/b"}]})");
+  std::vector<BookmarkEntry> list;
+  ASSERT_TRUE(BookmarkFile::load(book, list));
+  const std::string before = get(path);
+
+  list.erase(list.begin());  // the user removes /a
+  fakeSd::readFails = {path};
+  EXPECT_FALSE(BookmarkFile::save(book, list));
+  list.push_back({"/c", "", "", 0.5f});
+  EXPECT_FALSE(BookmarkFile::save(book, list));  // still unreadable: the file stays
+  fakeSd::readFails.clear();
+  EXPECT_EQ(get(path), before);
+
+  list.push_back({"/d", "", "", 0.5f});
+  ASSERT_TRUE(BookmarkFile::save(book, list));
+  BookmarkFile::SyncState state;
+  ASSERT_TRUE(BookmarkFile::load(book, list, &state));
+  ASSERT_EQ(list.size(), 3u);
+  EXPECT_EQ(list[0].xpath, "/b");
+  EXPECT_EQ(list[1].xpath, "/c");
+  EXPECT_EQ(list[2].xpath, "/d");
+  // The server still has to hear of the removal that was not saved at first.
+  EXPECT_EQ(state.deleted, std::vector<uint64_t>{BookmarkUtil::syncId("/a")});
 }
 
 TEST_F(StoreRecovery, ABackupThatCannotBeComparedIsKept) {

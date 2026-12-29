@@ -77,8 +77,9 @@ bool BookmarkFile::save(const std::string& bookPath, const std::vector<BookmarkE
   // The lists callers hold do not carry deletions, so recover them from the file being replaced.
   SyncState state;
   {
+    const std::string path = BookmarkUtil::getBookmarkPath(bookPath);
     JsonDocument previous;
-    if (PersistableStoreBase::readDocFromFile(BookmarkUtil::getBookmarkPath(bookPath).c_str(), previous)) {
+    if (PersistableStoreBase::readDocFromFile(path.c_str(), previous)) {
       readSyncState(previous, state);
       for (JsonObjectConst obj : previous["bookmarks"].as<JsonArrayConst>()) {
         // After a first sync every removal is recorded: a renamed bookmark loses its synced
@@ -89,6 +90,11 @@ bool BookmarkFile::save(const std::string& bookPath, const std::vector<BookmarkE
                                       [xpath](const BookmarkEntry& bookmark) { return bookmark.xpath == xpath; });
         if (!kept) state.deleted.push_back(BookmarkUtil::syncId(xpath));
       }
+    } else if (!canSave(bookPath)) {
+      // Only this save failed: the caller's list is still the one it loaded, and its next save reads again.
+      PersistableStoreBase::forgetFailedRead(path.c_str());
+      LOG_ERR("BKM", "Bookmarks not saved: the file could not be read");
+      return false;
     }
   }
   return write(bookPath, bookmarks, state);

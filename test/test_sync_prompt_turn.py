@@ -19,6 +19,12 @@ assert "closeSyncOffer" not in body("noteUserMove"), "a page turn answers the qu
 # The answers: Back stays, Confirm or a tap on the question goes. Nothing else closes it.
 assert reader.count("closeSyncOffer(false);") == 1
 assert "Button::Back" in reader[reader.index("closeSyncOffer(false);") - 250 : reader.index("closeSyncOffer(false);")]
+# The open question holds the automatic turn through autoTurnPass (test/sync_question_turns), not by
+# restarting the interval, which also holds hand turns back.
+assert "autoTurnPass(syncOffer.has_value()," in body("loop")
+assert "if (syncOffer) lastPageTurnTime" not in reader
+assert "turnsAfterQuestion(accept," in body("closeSyncOffer")
+assert "turnsAfterQuestion(false," in body("handleSyncPlace")
 # Answerable only while on screen: a pass that did not draw it (end of book, an error) disarms it.
 render = body("render")
 assert render.index("syncPromptDrawn = false;") < render.index("ReaderActivity::render(std::move")

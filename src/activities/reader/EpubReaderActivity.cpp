@@ -56,6 +56,7 @@
 #include "SdCardFont.h"
 #include "SdCardFontSystem.h"
 #include "SilentRestart.h"
+#include "SyncQuestionTurns.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/settings/TextSettingsActivity.h"
 #include "clippings/ClippingText.h"
@@ -948,22 +949,22 @@ void EpubReaderActivity::loop() {
       return;
     }
 
-    if (RenderLock::peek()) {
-      lastPageTurnTime = millis();
-      return;
-    }
-
-    // Waits while the sync prompt is open, then starts a fresh interval.
-    if (syncOffer) lastPageTurnTime = millis();
-    if ((millis() - lastPageTurnTime) >= pageTurnDuration) {
-      bool succeeded;
-      {
-        RenderLock lock;
-        succeeded = pageTurnLocked(true, /*byPerson=*/false);
+    switch (autoTurnPass(syncOffer.has_value(), RenderLock::peek(), millis() - lastPageTurnTime, pageTurnDuration)) {
+      case AutoTurnPass::Restart:
+        lastPageTurnTime = millis();
+        return;
+      case AutoTurnPass::Turn: {
+        bool succeeded;
+        {
+          RenderLock lock;
+          succeeded = pageTurnLocked(true, /*byPerson=*/false);
+        }
+        notePageTurn(true, succeeded);
+        requestUpdate();
+        return;
       }
-      notePageTurn(true, succeeded);
-      requestUpdate();
-      return;
+      case AutoTurnPass::ReadInput:
+        break;
     }
   }
 
@@ -2304,6 +2305,7 @@ bool EpubReaderActivity::handleSyncPlace() {
         autosync::agreed(*syncOffer);
         syncOffer.reset();
         syncGate.reset();
+        turnsAfterQuestion(false, millis(), lastPageTurnTime, pendingManualTurn);
         return false;
       }
     }
@@ -2361,6 +2363,7 @@ void EpubReaderActivity::closeSyncOffer(const bool accept) {
   syncPromptPercent = -1;
   syncPromptShown = false;
   syncGate.reset();
+  turnsAfterQuestion(accept, millis(), lastPageTurnTime, pendingManualTurn);
   if (accept) {
     autosync::followed(answer);
     goToSyncPlace(answer.remote.place);

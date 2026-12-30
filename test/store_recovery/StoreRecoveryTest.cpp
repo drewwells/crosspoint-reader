@@ -804,6 +804,31 @@ TEST_F(StoreRecovery, ACutRenameKeepsTheCopyThatWasAtTheTarget) {
   }
 }
 
+// The copy at the target keeps a rollback from removing it, not a finished rename from leaving the old name.
+TEST_F(StoreRecovery, AFinishedRenameLeavesNoBookmarksAtTheOldName) {
+  bookCard();
+  put(marksOf(BOOK_B), get(marksOf(BOOK_A)));
+  planMove(BOOK_A, BOOK_B);
+  renameBook(BOOK_A, BOOK_B);
+  bookMove::settle();
+  EXPECT_EQ(xpaths(BOOK_B), "/a/b");
+  EXPECT_FALSE(has(marksOf(BOOK_A)));
+}
+
+// Cut after the bookmarks moved, then another book put at the old path: it gets none of them.
+TEST_F(StoreRecovery, AKeptNoteGivesNothingToAnotherBookAtTheOldPath) {
+  bookCard();
+  planMove(BOOK_A, BOOK_B);
+  bool moved = false;
+  ASSERT_TRUE(PersistableStoreBase::moveDocFile(marksOf(BOOK_A), marksOf(BOOK_B), moved));
+  ASSERT_TRUE(Storage.remove(BOOK_A));
+  put(BOOK_A, "another book");
+  bookMove::settle();
+  EXPECT_FALSE(has(marksOf(BOOK_A)));
+  EXPECT_EQ(xpaths(BOOK_B), "/a/b");
+  EXPECT_FALSE(has(NOTE));
+}
+
 TEST_F(StoreRecovery, AKeptNoteDoesNotActOnAnotherBook) {
   bookCard();
   planMove(BOOK_A, BOOK_B);

@@ -3902,6 +3902,8 @@ void EpubReaderActivity::addBookmark() {
 
   if (!BookmarkFile::save(epub->getPath(), cachedBookmarks)) {
     LOG_ERR("ERS", "Failed to save bookmarks");
+    // Back to what the card holds: the same press again must not work from a list without the unsaved change.
+    loadCachedBookmarks();
     bookmarkFailed = true;
     showBookmarkMessage = true;
     bookmarkMessageTime = millis();

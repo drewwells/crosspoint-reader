@@ -222,6 +222,7 @@ void EpubReaderBookmarksActivity::swipeDelete(const int index) {
 #endif
 
 void EpubReaderBookmarksActivity::deleteSelectedBookmark() {
+  BookmarkEntry removed = std::move(bookmarks[nav.selected]);
   bookmarks.erase(bookmarks.begin() + nav.selected);
   // Deleting shifts every later bookmark's index, so the cached subtitles and
   // actionValues must be re-derived, not just trimmed — and before the SD
@@ -229,6 +230,13 @@ void EpubReaderBookmarksActivity::deleteSelectedBookmark() {
   rebuildBookmarkRowItems();
   if (!BookmarkFile::save(epubPath, bookmarks)) {
     LOG_ERR("EPB", "Failed to save bookmarks after delete");
+    // The card still has it: show it again, and say so.
+    bookmarks.insert(bookmarks.begin() + nav.selected, std::move(removed));
+    rebuildBookmarkRowItems();
+    const char* options[] = {tr(STR_OK_BUTTON)};
+    confirmPopup.show(tr(STR_SAVE_PROGRESS_FAILED), options, 1, 0, [](int) {});
+    requestUpdate(true);
+    return;
   }
 
   // Move selector up if we deleted the last item

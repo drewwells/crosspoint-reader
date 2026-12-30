@@ -2,7 +2,9 @@
 #include <HalStorage.h>
 #include <PersistableStore.h>
 #include <gtest/gtest.h>
+#include <util/BookCacheUtils.h>
 #include <util/BookMove.h>
+#include <util/BookOwner.h>
 #include <util/BookmarkFile.h>
 #include <util/BookmarkUtil.h>
 
@@ -511,10 +513,17 @@ void renameInBrowser(const std::string& from, const std::string& to) {
     }
     cacheMoved = true;
   }
-  const bool keep = PersistableStoreBase::docFileExists(marksOf(to));
+  const std::string old = BookmarkFile::filePath(from);
+  const std::string target = bookOwner::file(marksOf(to), to, from);
+  if (old.empty() || target.empty()) {
+    bookMove::settle();
+    return;
+  }
+  const bool keep = PersistableStoreBase::docFileExists(target);
   bool moved = false;
-  if (!PersistableStoreBase::moveDocFile(marksOf(from), marksOf(to), moved) || !ClippingStore::moveBook(from, to)) {
-    if (moved) PersistableStoreBase::moveDocFile(marksOf(to), marksOf(from), moved, keep);
+  BookmarkFile::handOver(from, to, old, target, from);
+  if (!PersistableStoreBase::moveDocFile(old, target, moved) || !ClippingStore::moveBook(from, to)) {
+    if (moved) PersistableStoreBase::moveDocFile(target, old, moved, keep);
     if (cacheMoved) Storage.rename(newCache.c_str(), oldCache.c_str());
   }
   bookMove::settle();
@@ -522,11 +531,16 @@ void renameInBrowser(const std::string& from, const std::string& to) {
 
 void moveToReadFolder(const std::string& from, const std::string& to) {
   bookMove::plan(from, to, true, cacheOf(from), cacheOf(to));
+  const std::string old = BookmarkFile::filePath(from);
+  const std::string target = bookOwner::file(marksOf(to), to, from);
   if (ClippingStore::moveBook(from, to) && Storage.exists(cacheOf(from).c_str())) {
     Storage.rename(cacheOf(from).c_str(), cacheOf(to).c_str());
   }
   bool moved = false;
-  if (has(to)) PersistableStoreBase::moveDocFile(marksOf(from), marksOf(to), moved);
+  if (has(to) && !old.empty() && !target.empty()) {
+    BookmarkFile::handOver(from, to, old, target, to);
+    PersistableStoreBase::moveDocFile(old, target, moved);
+  }
   bookMove::settle();
 }
 
@@ -783,7 +797,8 @@ TEST_F(StoreRecovery, ARenameThatFailsKeepsTheCopyThatWasAtTheTarget) {
     fakeSd::renameFails.clear();
     EXPECT_TRUE(has(BOOK_A));
     EXPECT_EQ(xpaths(BOOK_A), "/a/b");
-    EXPECT_EQ(xpaths(BOOK_B), "/a/b");
+    // No book is at the target, so the file is read as it is.
+    EXPECT_EQ(get(marksOf(BOOK_B)), get(marksOf(BOOK_A)));
   }
 }
 
@@ -798,7 +813,7 @@ TEST_F(StoreRecovery, ACutRenameKeepsTheCopyThatWasAtTheTarget) {
       // Both names: the cut was inside the book's own rename.
       if (!has(BOOK_A)) continue;
       EXPECT_EQ(xpaths(BOOK_A), "/a/b");
-      if (!has(BOOK_B)) EXPECT_EQ(xpaths(BOOK_B), "/a/b");
+      if (!has(BOOK_B)) EXPECT_EQ(get(marksOf(BOOK_B)), get(marksOf(BOOK_A)));
       if (::testing::Test::HasFailure()) return;
     }
   }
@@ -968,5 +983,535 @@ TEST_F(StoreRecovery, MovingAFileOntoItselfKeepsIt) {
     EXPECT_FALSE(moved);
     EXPECT_EQ(get(PATH), OLD);
   }
+}
+// Two books under one name. What the reader does when a book is opened:
+void openBook(const std::string& book, const std::string& title = "Title", const std::string& author = "Author") {
+  bookOwner::claim(marksOf(book), book, title, author);
+}
+
+bool addMark(const std::string& book, const std::string& xpath) {
+  auto list = marks(book);
+  list.push_back({xpath, "", "", 0.5f});
+  return BookmarkFile::save(book, list);
+}
+
+std::string ownerOf(const std::string& book) { return marksOf(book) + ".id"; }
+
+// The book at `path` is another one from now on, as after an upload under the same name.
+void replaceBook(const std::string& path, const std::string& content) {
+  ASSERT_TRUE(Storage.remove(path.c_str()));
+  put(path, content);
+}
+
+constexpr char FILED[] = R"({"bookmarks":[{"xpath":"/a"}],"acct":"me#doc","del":["0123456789abcdef"]})";
+
+TEST_F(StoreRecovery, BookmarksFromBeforeOwnerFilesLoadAndStayAsTheyWere) {
+  card({});
+  put(BOOK_A, "book A");
+  put(marksOf(BOOK_A), FILED);
+  EXPECT_EQ(xpaths(BOOK_A), "/a");
+  openBook(BOOK_A);
+  EXPECT_EQ(xpaths(BOOK_A), "/a");
+  EXPECT_EQ(get(marksOf(BOOK_A)), FILED);
+  EXPECT_TRUE(has(ownerOf(BOOK_A)));
+  const auto after = fakeSd::names;
+  openBook(BOOK_A);
+  EXPECT_EQ(fakeSd::names, after);
+}
+
+TEST_F(StoreRecovery, AnotherBookUnderTheSameNameGetsItsOwnBookmarks) {
+  card({});
+  put(BOOK_A, "book A");
+  put(marksOf(BOOK_A), FILED);
+  openBook(BOOK_A);
+  replaceBook(BOOK_A, "book B");
+  openBook(BOOK_A, "Other", "Author");
+  EXPECT_EQ(xpaths(BOOK_A), "");
+  ASSERT_TRUE(addMark(BOOK_A, "/b"));
+  openBook(BOOK_A, "Other", "Author");
+  EXPECT_EQ(xpaths(BOOK_A), "/b");
+  EXPECT_EQ(get(marksOf(BOOK_A)), FILED);
+  replaceBook(BOOK_A, "book A");
+  openBook(BOOK_A);
+  EXPECT_EQ(xpaths(BOOK_A), "/a");
+  // And back: the second book still has its own, whatever the first one did meanwhile.
+  replaceBook(BOOK_A, "book B");
+  openBook(BOOK_A, "Other", "Author");
+  EXPECT_EQ(xpaths(BOOK_A), "/b");
+}
+
+TEST_F(StoreRecovery, ASecondBookIsNotGivenTheNameItsBookmarksAreNotUnder) {
+  card({});
+  put(BOOK_A, "book A");
+  openBook(BOOK_A);
+  ASSERT_TRUE(addMark(BOOK_A, "/a"));
+  replaceBook(BOOK_A, "book B");
+  openBook(BOOK_A, "Other", "");
+  ASSERT_TRUE(addMark(BOOK_A, "/b"));
+  // The first book's file is gone (moved or cleared): the second keeps to its own.
+  ASSERT_TRUE(Storage.remove(marksOf(BOOK_A).c_str()));
+  openBook(BOOK_A, "Other", "");
+  EXPECT_EQ(xpaths(BOOK_A), "/b");
+}
+
+TEST_F(StoreRecovery, ATextBesideAnEpubDoesNotTakeItsBookmarks) {
+  for (const char* text : {"/A.txt", "/A.md"}) {
+    SCOPED_TRACE(text);
+    card({});
+    put(BOOK_A, "book A");
+    put(text, "a text");
+    put(marksOf(BOOK_A), FILED);
+    openBook(text, "", "");
+    EXPECT_EQ(xpaths(text), "");
+    ASSERT_TRUE(addMark(text, "/t"));
+    EXPECT_EQ(xpaths(text), "/t");
+    EXPECT_EQ(get(marksOf(BOOK_A)), FILED);
+    openBook(BOOK_A);
+    EXPECT_EQ(xpaths(BOOK_A), "/a");
+  }
+}
+
+// The text has used its second file: it stays the text's once no EPUB is beside it to say so.
+TEST_F(StoreRecovery, ATextKeepsItsBookmarksOnceTheEpubBesideItIsGone) {
+  for (const char* text : {"/A.txt", "/A.md"}) {
+    for (const int gone : {0, 1, 2}) {
+      SCOPED_TRACE(std::string(text) + " " + std::to_string(gone));
+      card({});
+      put(BOOK_A, "book A");
+      put(text, "a text");
+      openBook(text, "", "");
+      ASSERT_TRUE(addMark(text, "/t"));
+      if (gone == 0) ASSERT_TRUE(removeBookFile(BOOK_A));
+      if (gone == 1) ASSERT_TRUE(Storage.remove(BOOK_A));  // by a computer
+      if (gone == 2) renameInBrowser(BOOK_A, BOOK_B);
+      openBook(text, "", "");
+      EXPECT_EQ(xpaths(text), "/t");
+      ASSERT_TRUE(addMark(text, "/u"));
+      EXPECT_EQ(xpaths(text), "/t/u");
+      // Renamed, then moved into a folder.
+      const std::string renamed = std::string("/C") + (text + 2), moved = "/Read" + renamed;
+      renameInBrowser(text, renamed);
+      openBook(renamed, "", "");
+      EXPECT_EQ(xpaths(renamed), "/t/u");
+      Storage.mkdir("/Read");
+      renameInBrowser(renamed, moved);
+      openBook(moved, "", "");
+      EXPECT_EQ(xpaths(moved), "/t/u");
+    }
+  }
+}
+
+// A damaged owner file says nothing about the first name, and takes no book's second file from it.
+TEST_F(StoreRecovery, ADamagedOwnerFileLeavesASecondBookItsOwn) {
+  card({});
+  put(BOOK_A, "book A");
+  openBook(BOOK_A);
+  ASSERT_TRUE(addMark(BOOK_A, "/a"));
+  replaceBook(BOOK_A, "book B");
+  openBook(BOOK_A, "Other");
+  ASSERT_TRUE(addMark(BOOK_A, "/b"));
+  put(ownerOf(BOOK_A), "not json");
+  EXPECT_EQ(xpaths(BOOK_A), "/b");
+  openBook(BOOK_A, "Other");
+  EXPECT_EQ(xpaths(BOOK_A), "/b");
+}
+
+// Without an owner file, a text that cannot be read may have a second file: it is not given the first name.
+TEST_F(StoreRecovery, AnUnreadableTextWithoutAnOwnerFileChangesNoBookmarks) {
+  card({});
+  put("/A.txt", "a text");
+  put(marksOf("/A.txt"), FILED);
+  fakeSd::readFails.insert("/A.txt");
+  const auto before = fakeSd::names;
+  std::vector<BookmarkEntry> list;
+  EXPECT_FALSE(BookmarkFile::load("/A.txt", list));
+  EXPECT_FALSE(BookmarkFile::save("/A.txt", {{"/x", "", "", 0.1f}}));
+  EXPECT_EQ(fakeSd::names, before);
+  fakeSd::readFails.clear();
+  // Readable again, the file from before owner files is the text's, byte for byte.
+  openBook("/A.txt", "", "");
+  EXPECT_EQ(xpaths("/A.txt"), "/a");
+  EXPECT_EQ(get(marksOf("/A.txt")), FILED);
+}
+
+TEST_F(StoreRecovery, TwoPathsWithOneBookmarkNameKeepTheirOwn) {
+  card({});
+  put("/a/b.epub", "one");
+  put("/a_b.epub", "two");
+  openBook("/a/b.epub");
+  ASSERT_TRUE(addMark("/a/b.epub", "/1"));
+  openBook("/a_b.epub", "Other");
+  EXPECT_EQ(xpaths("/a_b.epub"), "");
+  ASSERT_TRUE(addMark("/a_b.epub", "/2"));
+  EXPECT_EQ(xpaths("/a/b.epub"), "/1");
+  EXPECT_EQ(xpaths("/a_b.epub"), "/2");
+}
+
+TEST_F(StoreRecovery, ACorrectedEpubKeepsItsBookmarks) {
+  struct Case {
+    const char *path, *title, *author;
+    bool kept;
+  };
+  for (const Case& c : {Case{BOOK_A, "Title", "Author", true}, Case{BOOK_A, "Title", "Someone", false},
+                        Case{BOOK_A, "Another", "Author", false}, Case{"/A.txt", "Title", "Author", false}}) {
+    SCOPED_TRACE(std::string(c.path) + " " + c.title + " " + c.author);
+    card({});
+    put(c.path, "first edition");
+    openBook(c.path);
+    ASSERT_TRUE(addMark(c.path, "/a"));
+    replaceBook(c.path, "second edition");
+    openBook(c.path, c.title, c.author);
+    EXPECT_EQ(xpaths(c.path), c.kept ? "/a" : "");
+  }
+  // No title says nothing about two books.
+  card({});
+  put(BOOK_A, "first");
+  openBook(BOOK_A, "", "");
+  ASSERT_TRUE(addMark(BOOK_A, "/a"));
+  replaceBook(BOOK_A, "second");
+  openBook(BOOK_A, "", "");
+  EXPECT_EQ(xpaths(BOOK_A), "");
+}
+
+TEST_F(StoreRecovery, ADeletedBooksBookmarksAreNotTheNextBooks) {
+  card({});
+  put(BOOK_A, "book A");
+  put(marksOf(BOOK_A), FILED);
+  ASSERT_TRUE(removeBookFile(BOOK_A));
+  EXPECT_EQ(get(marksOf(BOOK_A)), FILED);
+  put(BOOK_A, "book B");
+  openBook(BOOK_A);
+  EXPECT_EQ(xpaths(BOOK_A), "");
+  replaceBook(BOOK_A, "book A");
+  openBook(BOOK_A);
+  EXPECT_EQ(xpaths(BOOK_A), "/a");
+  // The title noted while it was there stays: a corrected edition put back later is known.
+  ASSERT_TRUE(removeBookFile(BOOK_A));
+  put(BOOK_A, "book A, corrected");
+  openBook(BOOK_A);
+  EXPECT_EQ(xpaths(BOOK_A), "/a");
+}
+
+TEST_F(StoreRecovery, ARenameOntoADeletedBooksNameTakesNothingOfItsAndIsNotRefused) {
+  for (const bool mine : {false, true}) {
+    SCOPED_TRACE(mine);
+    card({});
+    put(BOOK_B, "book B");
+    openBook(BOOK_B, "Theirs");
+    ASSERT_TRUE(addMark(BOOK_B, "/z"));
+    const std::string theirs = get(marksOf(BOOK_B));
+    ASSERT_TRUE(removeBookFile(BOOK_B));
+    put(BOOK_A, "book A");
+    openBook(BOOK_A);
+    if (mine) ASSERT_TRUE(addMark(BOOK_A, "/a"));
+    renameInBrowser(BOOK_A, BOOK_B);
+    ASSERT_TRUE(has(BOOK_B));
+    openBook(BOOK_B);
+    EXPECT_EQ(xpaths(BOOK_B), mine ? "/a" : "");
+    EXPECT_EQ(get(marksOf(BOOK_B)), theirs);
+  }
+}
+
+// The title goes along, so a corrected edition is still known under the new name.
+TEST_F(StoreRecovery, ARenamedBooksCorrectedEditionKeepsItsBookmarks) {
+  card({});
+  put(BOOK_A, "first edition");
+  openBook(BOOK_A);
+  ASSERT_TRUE(addMark(BOOK_A, "/a"));
+  renameInBrowser(BOOK_A, BOOK_B);
+  replaceBook(BOOK_B, "second edition");
+  openBook(BOOK_B);
+  EXPECT_EQ(xpaths(BOOK_B), "/a");
+}
+
+// Noted at the new name by the move itself: a book put there before the next open gets nothing.
+TEST_F(StoreRecovery, ABookPutAtARenamedBooksPathBeforeItIsOpenedGetsNoBookmarks) {
+  for (const bool atStart : {false, true}) {
+    SCOPED_TRACE(atStart);
+    card({});
+    put(BOOK_A, "book A");
+    put(marksOf(BOOK_A), FILED);
+    if (atStart) {
+      // Cut after the book was renamed, before its bookmarks were.
+      planMove(BOOK_A, BOOK_B);
+      renameBook(BOOK_A, BOOK_B);
+      bookMove::settle();
+    } else {
+      renameInBrowser(BOOK_A, BOOK_B);
+    }
+    ASSERT_EQ(get(marksOf(BOOK_B)), FILED);
+    replaceBook(BOOK_B, "another book");
+    openBook(BOOK_B);
+    EXPECT_EQ(xpaths(BOOK_B), "");
+  }
+}
+
+// What is at the target without an owner file is not noted as the moving book's.
+TEST_F(StoreRecovery, ARenameThatMovesNoBookmarksNotesNoOwnerAtTheTarget) {
+  for (const bool mine : {false, true}) {
+    SCOPED_TRACE(mine);
+    card({});
+    put(BOOK_A, "book A");
+    if (mine) put(marksOf(BOOK_A), FILED);
+    put(marksOf(BOOK_B), R"({"bookmarks":[{"xpath":"/z"}]})");
+    renameInBrowser(BOOK_A, BOOK_B);
+    EXPECT_EQ(has(BOOK_A), mine);
+    EXPECT_FALSE(has(ownerOf(BOOK_B)));
+  }
+}
+
+// A read that fails says nothing about which book this is: nothing is loaded, saved or removed.
+TEST_F(StoreRecovery, ABookOrOwnerFileThatCannotBeReadChangesNoBookmarks) {
+  for (const bool ownerFails : {true, false}) {
+    for (const bool second : {false, true}) {
+      SCOPED_TRACE(std::to_string(ownerFails) + std::to_string(second));
+      reboot();
+      card({});
+      put(BOOK_A, "book A");
+      openBook(BOOK_A);
+      ASSERT_TRUE(addMark(BOOK_A, "/a"));
+      if (second) {
+        replaceBook(BOOK_A, "book B");
+        openBook(BOOK_A, "Other", "");
+        ASSERT_TRUE(addMark(BOOK_A, "/b"));
+      }
+      const auto before = fakeSd::names;
+      fakeSd::readFails.insert(ownerFails ? ownerOf(BOOK_A) : std::string(BOOK_A));
+      openBook(BOOK_A);
+      std::vector<BookmarkEntry> list;
+      EXPECT_FALSE(BookmarkFile::load(BOOK_A, list));
+      EXPECT_FALSE(BookmarkFile::canSave(BOOK_A));
+      EXPECT_FALSE(BookmarkFile::save(BOOK_A, {{"/x", "", "", 0.1f}}));
+      EXPECT_FALSE(BookmarkFile::saveSynced(BOOK_A, {}, "me#doc"));
+      EXPECT_EQ(fakeSd::names, before);
+      fakeSd::readFails.clear();
+      EXPECT_EQ(xpaths(BOOK_A), second ? "/b" : "/a");
+    }
+  }
+}
+
+// A rename cannot tell whose bookmarks move: nothing does.
+TEST_F(StoreRecovery, ARenameIsRefusedWhileTheBookCannotBeRead) {
+  card({});
+  put(BOOK_A, "book A");
+  openBook(BOOK_A);
+  ASSERT_TRUE(addMark(BOOK_A, "/a"));
+  const auto before = fakeSd::names;
+  fakeSd::readFails.insert(BOOK_A);
+  renameInBrowser(BOOK_A, BOOK_B);
+  fakeSd::readFails.clear();
+  EXPECT_EQ(fakeSd::names, before);
+}
+
+// Cut while the owner file is written, at a first open or for a corrected edition: a later open finishes it.
+TEST_F(StoreRecovery, ACutWhileTheOwnerIsNotedLosesNothing) {
+  for (const bool edition : {false, true}) {
+    for (const bool inside : {false, true}) {
+      for (unsigned i = 1;; ++i) {
+        SCOPED_TRACE(std::to_string(edition) + " cut " + std::to_string(i) + (inside ? " inside" : " after"));
+        reboot();
+        card({});
+        put(BOOK_A, "book A");
+        put(marksOf(BOOK_A), FILED);
+        if (edition) {
+          openBook(BOOK_A);
+          replaceBook(BOOK_A, "second edition");
+        }
+        (inside ? fakeSd::cutInside : fakeSd::cutAfter) = fakeSd::mutation + i;
+        bool wasCut = false;
+        try {
+          openBook(BOOK_A);
+        } catch (const fakeSd::PowerCut&) {
+          wasCut = true;
+        }
+        reboot();
+        writeOtherFiles();
+        openBook(BOOK_A);
+        EXPECT_EQ(xpaths(BOOK_A), "/a");
+        EXPECT_EQ(get(marksOf(BOOK_A)), FILED);
+        replaceBook(BOOK_A, "book C");
+        openBook(BOOK_A, "Other", "");
+        EXPECT_EQ(xpaths(BOOK_A), "");
+        if (!wasCut || ::testing::Test::HasFailure()) break;
+      }
+    }
+  }
+}
+// Cuts of a move where one side uses its second name. What another book left under a first name never changes.
+void everyCutBesideAnotherBook(const Flow flow, const bool sourceIsSecond) {
+  const std::string theirs = R"({"bookmarks":[{"xpath":"/z"}]})";
+  const std::string shared = sourceIsSecond ? BOOK_A : BOOK_B;
+  const auto setUp = [&] {
+    bookCard();
+    const std::string own = get(marksOf(BOOK_A));
+    put(ownerOf(shared), R"({"h":"another","epub":true,"title":"Theirs"})");
+    put(marksOf(shared), theirs);
+    if (sourceIsSecond) put(bookOwner::secondFile(marksOf(BOOK_A), BOOK_A), own);
+    openBook(BOOK_A);
+    ASSERT_EQ(xpaths(BOOK_A), "/a/b");
+  };
+  for (const bool inside : {false, true}) {
+    for (unsigned i = 1;; ++i) {
+      reboot();
+      setUp();
+      if (!runFlow(flow, {i, inside})) break;
+      const auto names = fakeSd::names;
+      const auto chains = fakeSd::chains;
+      const auto used = fakeSd::used;
+      for (const bool startInside : {false, true}) {
+        for (unsigned j = 0;; ++j) {
+          bool startCut = false;
+          for (const char* next : {BOOK_A, BOOK_B, BOOK_C}) {
+            SCOPED_TRACE("cut " + std::to_string(i) + (inside ? " inside" : " after") + ", start cut " +
+                         std::to_string(j) + (startInside ? " inside" : " after") + ", then " + next);
+            fakeSd::names = names;
+            fakeSd::chains = chains;
+            fakeSd::used = used;
+            startCut = start({j, startInside});
+            checkAfterStart(next);
+            EXPECT_EQ(get(marksOf(shared)), theirs);
+            if (::testing::Test::HasFailure()) return;
+          }
+          if (j > 0 && !startCut) break;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(StoreRecovery, ASecondBooksRenameCutAtAnyStepKeepsItsBookmarks) {
+  everyCutBesideAnotherBook(renameInBrowser, true);
+}
+
+TEST_F(StoreRecovery, ASecondBooksMoveToTheReadFolderCutAtAnyStepKeepsItsBookmarks) {
+  everyCutBesideAnotherBook(moveToReadFolder, true);
+}
+
+TEST_F(StoreRecovery, ARenameOntoAnotherBooksNameCutAtAnyStepKeepsBoth) {
+  everyCutBesideAnotherBook(renameInBrowser, false);
+}
+
+TEST_F(StoreRecovery, AMoveOntoAnotherBooksNameCutAtAnyStepKeepsBoth) {
+  everyCutBesideAnotherBook(moveToReadFolder, false);
+}
+
+// The names a note picks are worked out from the book: it can reach no other book's second file.
+TEST_F(StoreRecovery, ANoteCannotNameAnotherBooksSecondFile) {
+  card({});
+  put(BOOK_B, "book B");
+  const std::string other = bookOwner::secondFile(marksOf(BOOK_A), BOOK_B) + "x";
+  put(marksOf(BOOK_A), FILED);
+  put(other, "other");
+  JsonDocument doc;
+  doc["from"] = BOOK_A;
+  doc["to"] = BOOK_B;
+  doc["size"] = "6";
+  doc["bookmarks"] = true;
+  doc["secondFrom"] = true;
+  String json;
+  serializeJson(doc, json);
+  put(NOTE, json.c_str());
+  bookMove::settle();
+  EXPECT_EQ(get(marksOf(BOOK_A)), FILED);
+  EXPECT_EQ(get(other), "other");
+}
+
+// The book is read to work the names out. While that fails, the note waits.
+TEST_F(StoreRecovery, ANoteForASecondBookWaitsForTheBookToBeRead) {
+  card({});
+  put(BOOK_A, "book A");
+  put(cacheOf(BOOK_A), "cache A");
+  put(ownerOf(BOOK_A), R"({"h":"another"})");
+  put(marksOf(BOOK_A), FILED);
+  openBook(BOOK_A);
+  ASSERT_TRUE(addMark(BOOK_A, "/mine"));
+  planMove(BOOK_A, BOOK_B);
+  renameBook(BOOK_A, BOOK_B);
+  fakeSd::readFails.insert(BOOK_B);
+  bookMove::settle();
+  fakeSd::readFails.clear();
+  ASSERT_TRUE(has(NOTE));
+  bookMove::settle();
+  EXPECT_FALSE(has(NOTE));
+  openBook(BOOK_B);
+  EXPECT_EQ(xpaths(BOOK_B), "/mine");
+  EXPECT_EQ(get(marksOf(BOOK_A)), FILED);
+}
+// An owner file that names no book counts as none.
+TEST_F(StoreRecovery, AnOwnerFileWithoutAnIdSaysNothing) {
+  card({});
+  put(BOOK_A, "book A");
+  put(marksOf(BOOK_A), FILED);
+  put(ownerOf(BOOK_A), "{}");
+  EXPECT_EQ(xpaths(BOOK_A), "/a");
+}
+
+// A cut save can leave only the backup, which is the book's data all the same.
+TEST_F(StoreRecovery, ABackupAloneIsNotTakenByAnotherBook) {
+  card({});
+  put(BOOK_A, "book A");
+  openBook(BOOK_A);
+  put(marksOf(BOOK_A) + ".bak", FILED);
+  replaceBook(BOOK_A, "book B");
+  openBook(BOOK_A, "Other");
+  EXPECT_EQ(xpaths(BOOK_A), "");
+}
+
+TEST_F(StoreRecovery, ANameWithNothingUnderItGoesToTheBookThatIsOpened) {
+  card({});
+  put(BOOK_A, "book A");
+  openBook(BOOK_A);
+  replaceBook(BOOK_A, "book B");
+  openBook(BOOK_A, "Other");
+  ASSERT_TRUE(addMark(BOOK_A, "/b"));
+  EXPECT_TRUE(has(marksOf(BOOK_A)));
+}
+
+// X.epub and X.txt share a name: the same title does not make one an edition of the other.
+TEST_F(StoreRecovery, ATextIsNotAnEditionOfAnEpubNorTheReverse) {
+  for (const bool epubFirst : {true, false}) {
+    SCOPED_TRACE(epubFirst);
+    const char* first = epubFirst ? BOOK_A : "/A.txt";
+    const char* second = epubFirst ? "/A.txt" : BOOK_A;
+    card({});
+    put(first, "first");
+    openBook(first);
+    ASSERT_TRUE(addMark(first, "/a"));
+    ASSERT_TRUE(Storage.remove(first));
+    put(second, "second");
+    openBook(second);
+    EXPECT_EQ(xpaths(second), "");
+  }
+}
+
+// An owner file left without data is another book's until a book is opened there.
+TEST_F(StoreRecovery, AnOwnerFileWithNothingUnderItIsHandedOverByAnOpenOnly) {
+  card({});
+  put(BOOK_A, "book A");
+  openBook(BOOK_A, "Theirs");
+  const std::string owner = get(ownerOf(BOOK_A));
+  replaceBook(BOOK_A, "book B");
+  // Nothing was noted for this book, as when the write at its open failed.
+  ASSERT_TRUE(addMark(BOOK_A, "/b"));
+  EXPECT_FALSE(has(marksOf(BOOK_A)));
+  EXPECT_EQ(get(ownerOf(BOOK_A)), owner);
+  openBook(BOOK_A);
+  EXPECT_EQ(xpaths(BOOK_A), "/b");
+}
+
+// The list and whether it may be saved back come from one answer about whose it is.
+TEST_F(StoreRecovery, ALoadThatCannotTellTheOwnerSaysNotToSaveBack) {
+  card({});
+  put(BOOK_A, "book A");
+  openBook(BOOK_A);
+  ASSERT_TRUE(addMark(BOOK_A, "/a"));
+  std::vector<BookmarkEntry> list;
+  bool canSaveAfter = true;
+  fakeSd::readFails.insert(BOOK_A);
+  EXPECT_FALSE(BookmarkFile::load(BOOK_A, list, nullptr, &canSaveAfter));
+  EXPECT_FALSE(canSaveAfter);
+  fakeSd::readFails.clear();
+  EXPECT_TRUE(BookmarkFile::load(BOOK_A, list, nullptr, &canSaveAfter));
+  EXPECT_TRUE(canSaveAfter);
 }
 }  // namespace

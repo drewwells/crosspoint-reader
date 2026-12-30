@@ -66,6 +66,7 @@
 #include "network/WifiService.h"
 #include "sync/SyncEngine.h"
 #include "util/BookMove.h"
+#include "util/BookOwner.h"
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
 #include "util/ScreenshotUtil.h"
@@ -180,6 +181,9 @@ void moveFinishedBookToReadFolder(const std::string& srcPath, const std::string&
   LOG_INF("ERS", "Moving finished epub: %s -> %s", srcPath.c_str(), dstPath.c_str());
   const std::string newCachePath = Epub::makeCachePath(dstPath, "/.crosspoint", srcPath);
   bookMove::plan(srcPath, dstPath, true, oldCachePath, newCachePath);
+  // Asked while the book is still at srcPath.
+  const std::string oldBookmarkPath = BookmarkFile::filePath(srcPath);
+  const std::string newBookmarkPath = bookOwner::file(BookmarkUtil::getBookmarkPath(dstPath), dstPath, srcPath);
   if (!ClippingStore::moveBook(srcPath, dstPath)) {
     bookMove::settle();
     LOG_ERR("ERS", "Failed to move finished book and clippings to '/Read' folder");
@@ -216,9 +220,11 @@ void moveFinishedBookToReadFolder(const std::string& srcPath, const std::string&
 
   // Bookmarks are stored under the book's path. Like the cache, a failed move
   // is not fatal: the book is already in place.
-  const std::string oldBookmarkPath = BookmarkUtil::getBookmarkPath(srcPath);
-  const std::string newBookmarkPath = BookmarkUtil::getBookmarkPath(dstPath);
-  if (bool moved; !PersistableStoreBase::moveDocFile(oldBookmarkPath, newBookmarkPath, moved)) {
+  if (!oldBookmarkPath.empty() && !newBookmarkPath.empty()) {
+    BookmarkFile::handOver(srcPath, dstPath, oldBookmarkPath, newBookmarkPath, dstPath);
+  }
+  if (bool moved; oldBookmarkPath.empty() || newBookmarkPath.empty() ||
+                  !PersistableStoreBase::moveDocFile(oldBookmarkPath, newBookmarkPath, moved)) {
     LOG_ERR("ERS", "Failed to move bookmarks %s -> %s (non-fatal)", oldBookmarkPath.c_str(), newBookmarkPath.c_str());
   }
   bookMove::settle();
@@ -369,6 +375,9 @@ bool EpubReaderActivity::loadBook() {
   ownPlace = progressLoaded;
 
   loadLinkStack();
+  // Before anything reads them: what is kept under this path may be another book's.
+  bookOwner::claim(BookmarkUtil::getBookmarkPath(epub->getPath()), epub->getPath(), epub->getTitle(),
+                   epub->getAuthor());
   loadCachedBookmarks();
   if (!CLIPPINGS.loadForBook(epub->getPath(), epub->getTitle(), epub->getAuthor(), "epub")) {
     LOG_ERR("CLIP", "Failed to load clippings for %s", epub->getPath().c_str());
@@ -3821,8 +3830,7 @@ void EpubReaderActivity::loadCachedBookmarks() {
     return;
   }
 
-  BookmarkFile::load(epub->getPath(), cachedBookmarks);
-  bookmarksRead = BookmarkFile::canSave(epub->getPath());
+  BookmarkFile::load(epub->getPath(), cachedBookmarks, nullptr, &bookmarksRead);
   updateBookmarkFlag();
 }
 

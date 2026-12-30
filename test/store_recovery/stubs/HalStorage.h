@@ -28,6 +28,7 @@ class HalFile {
     pos = offset;
     return file.seek(offset);
   }
+  bool seekSet(size_t offset) { return seek(offset); }
   bool seekCur(size_t offset) { return seek(pos + offset); }
   bool truncate(size_t) { return false; }
   int read(void* destination, size_t count) {
@@ -53,6 +54,7 @@ class HalStorage {
   bool mkdir(const char* path) { return card.mkdir(path); }
   bool remove(const char* path) { return card.remove(path); }
   bool rename(const char* from, const char* to) { return card.rename(from, to); }
+  bool removeDir(const char* path) { return card.removeDir(path); }
   String readFile(const char* path) { return card.readFile(path); }
   bool writeFile(const char* path, const String& content) { return card.writeFile(path, content); }
   bool openFileForWrite(const char* module, const char* path, HalFile& file) {

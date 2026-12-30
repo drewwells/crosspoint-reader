@@ -4,11 +4,14 @@
 #include <FsHelpers.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <PersistableStore.h>
 #include <Xtc.h>
 #include <strings.h>
 
 #include <cstring>
 
+#include "BookOwner.h"
+#include "BookmarkUtil.h"
 #include "ClippingStore.h"
 
 namespace {
@@ -70,6 +73,11 @@ void sleepImageChanged(const char* path) {
 
 bool removeBookFile(const std::string& path) {
   const std::string cachePath = getBookCachePath(path);
+  // Bookmarks outlive their book. Noted as its own, so that the next book at this path does not take them.
+  if (FsHelpers::hasReflowableBookExtension(path)) {
+    const std::string bookmarks = BookmarkUtil::getBookmarkPath(path);
+    if (PersistableStoreBase::docFileExists(bookmarks)) bookOwner::claim(bookmarks, path, "", "");
+  }
   if (!Storage.remove(path.c_str())) return false;
   sleepImageChanged(path.c_str());
   if (!cachePath.empty() && Storage.exists(cachePath.c_str()) && !Storage.removeDir(cachePath.c_str())) {

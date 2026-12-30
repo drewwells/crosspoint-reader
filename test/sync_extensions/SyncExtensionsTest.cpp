@@ -34,6 +34,8 @@ KOReaderSyncClient::Error KOReaderSyncClient::updateProgress(const KOReaderProgr
 std::string KOReaderDocumentId::calculate(const std::string&) { return "binary-id"; }
 std::string KOReaderDocumentId::calculateFromFilename(const std::string&) { return "filename-id"; }
 
+extern bool bookOwnerUnknown;
+
 namespace {
 constexpr const char* book = "/book.epub";
 const std::string document(32, 'a');
@@ -156,6 +158,22 @@ void bookmarksMerge() {
   assert(bookmarkSync::run(sync, book, document));
   assert(uploads.size() == 1 && acceptedCount(uploads[0]) == 3);
   syncCredentials.username = "reader";
+}
+
+// Nothing is sent, fetched or saved while it cannot be told whose the file is, even with no file under the name.
+void bookmarksOfAnUnknownOwnerAreNotSynced() {
+  fake::reset();
+  int requests = 0;
+  fake::server = [&](const std::string&, const std::string&, const std::string&) -> std::string {
+    ++requests;
+    return "{}";
+  };
+  SyncRequest sync;
+  assert(sync.ready());
+  bookOwnerUnknown = true;
+  assert(!bookmarkSync::run(sync, book, document));
+  bookOwnerUnknown = false;
+  assert(requests == 0);
 }
 
 void engineGatesEveryUpload() {
@@ -388,6 +406,7 @@ int main() {
   fake::syncHeap = 100000;  // room for the heap transfer buffer and TLS
   localDeletionIsRemembered();
   bookmarksMerge();
+  bookmarksOfAnUnknownOwnerAreNotSynced();
   engineGatesEveryUpload();
   sessionsUploadOnce();
   summaryIsCutOnCharacterBoundary();

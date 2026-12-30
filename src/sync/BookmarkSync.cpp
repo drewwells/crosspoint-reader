@@ -175,8 +175,9 @@ bool bookmarkSync::run(SyncRequest& sync, const std::string& bookPath, const std
 
   std::vector<BookmarkEntry> bookmarks;
   BookmarkFile::SyncState state;
-  if (!BookmarkFile::load(bookPath, bookmarks, &state) &&
-      Storage.exists(BookmarkUtil::getBookmarkPath(bookPath).c_str())) {
+  const bool loaded = BookmarkFile::load(bookPath, bookmarks, &state);
+  const std::string file = loaded ? std::string() : BookmarkFile::filePath(bookPath);
+  if (!loaded && (file.empty() || Storage.exists(file.c_str()))) {
     // An unreadable file is not an empty list: saving the server's list over it would drop local bookmarks.
     LOG_ERR("BKS", "Bookmark file unreadable; sync skipped");
     return false;

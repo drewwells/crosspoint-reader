@@ -11,6 +11,8 @@
 
 #include "../ClippingStore.h"
 #include "../network/ProtectedPaths.h"
+#include "BookOwner.h"
+#include "BookmarkFile.h"
 #include "BookmarkUtil.h"
 
 namespace {
@@ -64,14 +66,15 @@ void bookMove::plan(const std::string& from, const std::string& to, const bool h
   settle();
   // Noted only if the new place is free for it: settle() moves things back too, and must never take what was
   // already there.
-  bool bookmarks = false;
+  std::string old, target;
   if (hasBookmarks) {
-    const std::string old = BookmarkUtil::getBookmarkPath(from);
-    bookmarks = PersistableStoreBase::docFileExists(old) &&
-                PersistableStoreBase::canMoveDocFile(old, BookmarkUtil::getBookmarkPath(to));
+    old = BookmarkFile::filePath(from);
+    target = bookOwner::file(BookmarkUtil::getBookmarkPath(to), to, from);
   }
+  const bool bookmarks = !old.empty() && !target.empty() && PersistableStoreBase::docFileExists(old) &&
+                         PersistableStoreBase::canMoveDocFile(old, target);
   // The target already holds a copy: moving back must leave that one.
-  const bool keep = bookmarks && PersistableStoreBase::docFileExists(BookmarkUtil::getBookmarkPath(to));
+  const bool keep = bookmarks && PersistableStoreBase::docFileExists(target);
   const bool cache = !cacheFrom.empty() && Storage.exists(cacheFrom.c_str()) && !Storage.exists(cacheTo.c_str());
   const bool highlights = ClippingStore::canMoveStores(from, to);
   if (!bookmarks && !cache && !highlights) return;
@@ -82,6 +85,9 @@ void bookMove::plan(const std::string& from, const std::string& to, const bool h
   doc["size"] = bookSize(from);
   doc["keep"] = keep;
   doc["bookmarks"] = bookmarks;
+  // Which of its two names each side uses. No name is noted: settle() works it out from the book it finds.
+  doc["secondFrom"] = bookmarks && old != BookmarkUtil::getBookmarkPath(from);
+  doc["secondTo"] = bookmarks && target != BookmarkUtil::getBookmarkPath(to);
   doc["highlights"] = highlights;
   if (cache) {
     doc["cacheFrom"] = cacheFrom;
@@ -129,11 +135,17 @@ void bookMove::settle() {
       done = Storage.rename(cache.c_str(), cacheTarget.c_str());
     }
     if (doc["bookmarks"] | false) {
+      const std::string& book = atTo ? to : from;
+      const auto name = [&book](const std::string& side, const bool second) {
+        const std::string primary = BookmarkUtil::getBookmarkPath(side);
+        return second ? bookOwner::secondFile(primary, book) : primary;
+      };
+      const std::string source = name(atTo ? from : to, doc[atTo ? "secondFrom" : "secondTo"] | false);
+      const std::string target = name(atTo ? to : from, doc[atTo ? "secondTo" : "secondFrom"] | false);
       bool moved = false;
-      done = PersistableStoreBase::moveDocFile(BookmarkUtil::getBookmarkPath(atTo ? from : to),
-                                               BookmarkUtil::getBookmarkPath(atTo ? to : from), moved,
-                                               !atTo && (doc["keep"] | false)) &&
-             done;
+      const bool named = !source.empty() && !target.empty();
+      if (named && atTo) BookmarkFile::handOver(from, to, source, target, book);
+      done = named && PersistableStoreBase::moveDocFile(source, target, moved, !atTo && (doc["keep"] | false)) && done;
     }
     if (doc["highlights"] | false) done = ClippingStore::moveStores(atTo ? from : to, atTo ? to : from) && done;
     if (!done) {

@@ -9,6 +9,7 @@ c++ -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter -fno-exceptions -I"$j
   -Itest/clipping_store/stubs -Isrc -Ilib/Memory -Ilib/KOReaderSync -Ilib/Serialization -Ilib/Utf8 \
   test/sync_extensions/SyncExtensionsTest.cpp src/sync/SyncEngine.cpp src/sync/SyncRequest.cpp src/sync/BookmarkSync.cpp \
   src/clippings/ClippingSync.cpp src/ClippingStore.cpp lib/Serialization/CutRename.cpp lib/Utf8/Utf8.cpp \
-  src/sync/ReadingSessionLog.cpp src/util/BookmarkFile.cpp src/util/BookmarkUtil.cpp lib/Memory/BuildScratch.cpp \
+  src/sync/ReadingSessionLog.cpp src/util/BookmarkFile.cpp src/util/BookmarkUtil.cpp \
+  test/clipping_store/stubs/BookOwnerStub.cpp lib/Memory/BuildScratch.cpp \
   -o "$build_dir/test"
 "$build_dir/test"

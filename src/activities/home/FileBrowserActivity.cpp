@@ -25,6 +25,8 @@
 #include "sync/AutoSync.h"
 #include "util/BookCacheUtils.h"
 #include "util/BookMove.h"
+#include "util/BookOwner.h"
+#include "util/BookmarkFile.h"
 #include "util/BookmarkUtil.h"
 
 namespace fui = freeink::ui;
@@ -510,16 +512,24 @@ void FileBrowserActivity::renameSelectedFile(const std::string& oldPath, const s
                                        ? Epub::makeCachePath(newPath, "/.crosspoint", oldPath)
                                        : getBookCachePath(newPath);
   const bool hasBookmarks = FsHelpers::hasReflowableBookExtension(oldPath);
-  const std::string oldBookmarkPath = hasBookmarks ? BookmarkUtil::getBookmarkPath(oldPath) : "";
-  const std::string newBookmarkPath = hasBookmarks ? BookmarkUtil::getBookmarkPath(newPath) : "";
   bool cacheMoved = false;
   bool bookmarksMoved = false;
   bookMove::plan(oldPath, newPath, hasBookmarks, oldCachePath, newCachePath);
+  // Asked after plan(), which may first finish an earlier move.
+  const std::string oldBookmarkPath = hasBookmarks ? BookmarkFile::filePath(oldPath) : "";
+  const std::string newBookmarkPath =
+      hasBookmarks ? bookOwner::file(BookmarkUtil::getBookmarkPath(newPath), newPath, oldPath) : "";
+  if (hasBookmarks && (oldBookmarkPath.empty() || newBookmarkPath.empty())) {
+    LOG_ERR("FileBrowser", "Could not tell which bookmarks are the book's: %s", oldPath.c_str());
+    bookMove::settle();
+    return;
+  }
   const bool targetHadBookmarks = hasBookmarks && PersistableStoreBase::docFileExists(newBookmarkPath);
   if (!moveStatePath(oldCachePath, newCachePath, cacheMoved)) {
     bookMove::settle();
     return;
   }
+  if (hasBookmarks) BookmarkFile::handOver(oldPath, newPath, oldBookmarkPath, newBookmarkPath, oldPath);
   if (hasBookmarks && !PersistableStoreBase::moveDocFile(oldBookmarkPath, newBookmarkPath, bookmarksMoved)) {
     LOG_ERR("FileBrowser", "Failed to move bookmarks: %s -> %s", oldBookmarkPath.c_str(), newBookmarkPath.c_str());
     rollBackStatePath(oldCachePath, newCachePath, cacheMoved);

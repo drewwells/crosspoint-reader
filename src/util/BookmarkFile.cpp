@@ -7,6 +7,7 @@
 
 #include <algorithm>
 
+#include "BookOwner.h"
 #include "BookmarkUtil.h"
 
 namespace {
@@ -20,21 +21,38 @@ void readSyncState(const JsonDocument& doc, BookmarkFile::SyncState& state) {
   }
 }
 
-bool write(const std::string& bookPath, const std::vector<BookmarkEntry>& bookmarks,
-           const BookmarkFile::SyncState& state);
+bool write(const std::string& path, const std::vector<BookmarkEntry>& bookmarks, const BookmarkFile::SyncState& state);
+
+bool canSaveTo(const std::string& path) { return !path.empty() && PersistableStoreBase::canReplace(path.c_str()); }
 }  // namespace
 
-bool BookmarkFile::load(const std::string& bookPath, std::vector<BookmarkEntry>& bookmarks, SyncState* state) {
+std::string BookmarkFile::filePath(const std::string& bookPath) {
+  return bookOwner::file(BookmarkUtil::getBookmarkPath(bookPath), bookPath);
+}
+
+void BookmarkFile::handOver(const std::string& fromBook, const std::string& toBook, const std::string& fromFile,
+                            const std::string& toFile, const std::string& contentPath) {
+  // Nothing moves, or moveDocFile() will refuse: the owner file at the target stays.
+  if (!PersistableStoreBase::docFileExists(fromFile) || !PersistableStoreBase::canMoveDocFile(fromFile, toFile)) {
+    return;
+  }
+  bookOwner::handOver(toFile, BookmarkUtil::getBookmarkPath(toBook), BookmarkUtil::getBookmarkPath(fromBook),
+                      contentPath);
+}
+
+bool BookmarkFile::load(const std::string& bookPath, std::vector<BookmarkEntry>& bookmarks, SyncState* state,
+                        bool* canSaveAfter) {
   bookmarks.clear();
   if (state) *state = {};
 
   // Read/write go through PersistableStoreBase so the JSON parser and
   // serializer stay instantiated once, in PersistableStore.cpp.
-  const std::string path = BookmarkUtil::getBookmarkPath(bookPath);
+  const std::string path = filePath(bookPath);
   JsonDocument doc;
-  if (!PersistableStoreBase::readDocFromFile(path.c_str(), doc)) {
-    return false;
-  }
+  const bool read = !path.empty() && PersistableStoreBase::readDocFromFile(path.c_str(), doc);
+  // Asked of the file just read: whose it is is not asked a second time, when it might be answered differently.
+  if (canSaveAfter) *canSaveAfter = canSaveTo(path);
+  if (!read) return false;
 
   JsonArray arr = doc["bookmarks"].as<JsonArray>();
   bookmarks.reserve(arr.size());
@@ -63,21 +81,20 @@ bool BookmarkFile::load(const std::string& bookPath, std::vector<BookmarkEntry>&
   return true;
 }
 
-bool BookmarkFile::canSave(const std::string& bookPath) {
-  return PersistableStoreBase::canReplace(BookmarkUtil::getBookmarkPath(bookPath).c_str());
-}
+bool BookmarkFile::canSave(const std::string& bookPath) { return canSaveTo(filePath(bookPath)); }
 
 bool BookmarkFile::save(const std::string& bookPath, const std::vector<BookmarkEntry>& bookmarks) {
   // Asked before the read below: that read may work now, and the caller's list still comes from the one
   // that did not.
-  if (!canSave(bookPath)) {
+  // One answer for the whole save.
+  const std::string path = filePath(bookPath);
+  if (!canSaveTo(path)) {
     LOG_ERR("BKM", "Bookmarks not saved: the file could not be read");
     return false;
   }
   // The lists callers hold do not carry deletions, so recover them from the file being replaced.
   SyncState state;
   {
-    const std::string path = BookmarkUtil::getBookmarkPath(bookPath);
     JsonDocument previous;
     if (PersistableStoreBase::readDocFromFile(path.c_str(), previous)) {
       readSyncState(previous, state);
@@ -90,24 +107,24 @@ bool BookmarkFile::save(const std::string& bookPath, const std::vector<BookmarkE
                                       [xpath](const BookmarkEntry& bookmark) { return bookmark.xpath == xpath; });
         if (!kept) state.deleted.push_back(BookmarkUtil::syncId(xpath));
       }
-    } else if (!canSave(bookPath)) {
+    } else if (!canSaveTo(path)) {
       // Only this save failed: the caller's list is still the one it loaded, and its next save reads again.
       PersistableStoreBase::forgetFailedRead(path.c_str());
       LOG_ERR("BKM", "Bookmarks not saved: the file could not be read");
       return false;
     }
   }
-  return write(bookPath, bookmarks, state);
+  return write(path, bookmarks, state);
 }
 
 bool BookmarkFile::saveSynced(const std::string& bookPath, const std::vector<BookmarkEntry>& bookmarks,
                               const std::string& account) {
-  return write(bookPath, bookmarks, {{}, account});
+  const std::string path = filePath(bookPath);
+  return !path.empty() && write(path, bookmarks, {{}, account});
 }
 
 namespace {
-bool write(const std::string& bookPath, const std::vector<BookmarkEntry>& bookmarks,
-           const BookmarkFile::SyncState& state) {
+bool write(const std::string& path, const std::vector<BookmarkEntry>& bookmarks, const BookmarkFile::SyncState& state) {
   for (const auto& bookmark : bookmarks) {
     if (bookmark.name.size() > BookmarkEntry::MAX_NAME_LENGTH) {
       LOG_ERR("BKM", "Bookmark name exceeds %zu bytes", BookmarkEntry::MAX_NAME_LENGTH);
@@ -157,7 +174,6 @@ bool write(const std::string& bookPath, const std::vector<BookmarkEntry>& bookma
 
   // writeDocToFile ensures /.crosspoint; the bookmarks subdirectory is ours.
   Storage.mkdir(BookmarkUtil::getBookmarksDir().c_str());
-  const std::string path = BookmarkUtil::getBookmarkPath(bookPath);
   return PersistableStoreBase::writeDocToFile(path.c_str(), doc);
 }
 }  // namespace

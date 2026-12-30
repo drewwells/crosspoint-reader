@@ -16,7 +16,7 @@ def body(name: str) -> str:
     return reader[start : reader.index("\n}\n", start)]
 
 
-assert "bookmarksRead = BookmarkFile::canSave(" in body("loadCachedBookmarks")
+assert "cachedBookmarks, nullptr, &bookmarksRead);" in body("loadCachedBookmarks")
 add = body("addBookmark")
 change = add.index("cachedBookmarks.erase(")
 assert "if (!bookmarksRead) {" in add[:change], "no second try before the list is changed"

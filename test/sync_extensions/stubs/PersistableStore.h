@@ -7,6 +7,9 @@
 struct PersistableStoreBase {
   static bool canReplace(const char*) { return true; }
   static void forgetFailedRead(const char*) {}
+  static bool docFileExists(const std::string& path) { return fake::files.count(path) != 0; }
+  // Not moved by anything tested here.
+  static bool canMoveDocFile(const std::string&, const std::string&) { return false; }
   static bool writeDocToFile(const char* path, const JsonDocument& doc) {
     std::string json;
     serializeJson(doc, json);

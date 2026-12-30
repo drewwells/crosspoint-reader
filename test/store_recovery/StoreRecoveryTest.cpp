@@ -585,7 +585,8 @@ void expectBookWhole(const std::string& book, const std::string& expected) {
   EXPECT_EQ(xpaths(book), expected);
   EXPECT_EQ(cached(book), "cache A");
   EXPECT_EQ(highlights(book), "onetwo");
-  EXPECT_EQ(has(clipsOf(book) + ".deleted") ? get(clipsOf(book) + ".deleted") : "", "deletions");
+  const std::string clips = bookOwner::file(clipsOf(book), book);
+  EXPECT_EQ(has(clips + ".deleted") ? get(clips + ".deleted") : "", "deletions");
   ASSERT_TRUE(highlight(book, "three"));
   auto list = marks(book);
   list.push_back({"/new", "", "", 0.5f});
@@ -596,7 +597,8 @@ void expectBookWhole(const std::string& book, const std::string& expected) {
   for (const char* other : {BOOK_A, BOOK_B, BOOK_C}) {
     if (book != other) {
       EXPECT_EQ(xpaths(other), "") << other;
-      EXPECT_EQ(highlights(other), "") << other;
+      // Not loaded: no book is there to say whose an owner file left under the name is.
+      if (!has(clipsOf(other)) || get(clipsOf(other)) != "theirs") EXPECT_FALSE(has(clipsOf(other))) << other;
     }
   }
 }
@@ -763,11 +765,11 @@ TEST_F(StoreRecovery, HighlightsThatDifferUnderBothPathsBothStay) {
   card({});
   put(clipsOf(BOOK_A), "mine");
   put(clipsOf(BOOK_B), "other");
-  EXPECT_FALSE(ClippingStore::moveStores(BOOK_B, BOOK_A));
+  EXPECT_FALSE(ClippingStore::moveStores(clipsOf(BOOK_B), clipsOf(BOOK_A)));
   EXPECT_EQ(get(clipsOf(BOOK_A)), "mine");
   EXPECT_EQ(get(clipsOf(BOOK_B)), "other");
   put(clipsOf(BOOK_B), "mine");
-  EXPECT_TRUE(ClippingStore::moveStores(BOOK_B, BOOK_A));
+  EXPECT_TRUE(ClippingStore::moveStores(clipsOf(BOOK_B), clipsOf(BOOK_A)));
   EXPECT_EQ(get(clipsOf(BOOK_A)), "mine");
   EXPECT_EQ(get(clipsOf(BOOK_B) + ".cut0"), "mine");
   EXPECT_FALSE(has(clipsOf(BOOK_B)));
@@ -1346,7 +1348,15 @@ void everyCutBesideAnotherBook(const Flow flow, const bool sourceIsSecond) {
     const std::string own = get(marksOf(BOOK_A));
     put(ownerOf(shared), R"({"h":"another","epub":true,"title":"Theirs"})");
     put(marksOf(shared), theirs);
-    if (sourceIsSecond) put(bookOwner::secondFile(marksOf(BOOK_A), BOOK_A), own);
+    if (sourceIsSecond) {
+      put(bookOwner::secondFile(marksOf(BOOK_A), BOOK_A), own);
+      const std::string second = bookOwner::secondFile(clipsOf(BOOK_A), BOOK_A);
+      for (const char* suffix : {"", ".deleted", ".migrate.bak"}) {
+        ASSERT_TRUE(Storage.rename((clipsOf(BOOK_A) + suffix).c_str(), (second + suffix).c_str()));
+      }
+    }
+    put(clipsOf(shared) + ".id", R"({"h":"another","epub":true,"title":"Theirs"})");
+    put(clipsOf(shared), "theirs");
     openBook(BOOK_A);
     ASSERT_EQ(xpaths(BOOK_A), "/a/b");
   };
@@ -1370,6 +1380,8 @@ void everyCutBesideAnotherBook(const Flow flow, const bool sourceIsSecond) {
             startCut = start({j, startInside});
             checkAfterStart(next);
             EXPECT_EQ(get(marksOf(shared)), theirs);
+            EXPECT_EQ(get(clipsOf(shared)), "theirs");
+            EXPECT_FALSE(has(clipsOf(shared) + ".deleted"));
             if (::testing::Test::HasFailure()) return;
           }
           if (j > 0 && !startCut) break;
@@ -1437,6 +1449,118 @@ TEST_F(StoreRecovery, ANoteForASecondBookWaitsForTheBookToBeRead) {
   EXPECT_EQ(xpaths(BOOK_B), "/mine");
   EXPECT_EQ(get(marksOf(BOOK_A)), FILED);
 }
+// The highlights' owner is noted like the bookmarks'.
+void openWithClips(const std::string& book, const std::string& title = "Title") {
+  bookOwner::claim(ClippingStore::storePath(book), book, title, "Author");
+}
+
+TEST_F(StoreRecovery, HighlightsFromBeforeOwnerFilesLoadAndStayAsTheyWere) {
+  card({});
+  put(BOOK_A, "book A");
+  ASSERT_TRUE(highlight(BOOK_A, "one"));
+  const std::string before = get(clipsOf(BOOK_A));
+  openWithClips(BOOK_A);
+  EXPECT_EQ(highlights(BOOK_A), "one");
+  EXPECT_EQ(get(clipsOf(BOOK_A)), before);
+}
+
+TEST_F(StoreRecovery, AnotherBookUnderTheSameNameGetsItsOwnHighlights) {
+  card({});
+  put(BOOK_A, "book A");
+  openWithClips(BOOK_A);
+  ASSERT_TRUE(highlight(BOOK_A, "one"));
+  const std::string first = get(clipsOf(BOOK_A));
+  replaceBook(BOOK_A, "book B");
+  openWithClips(BOOK_A, "Other");
+  EXPECT_EQ(highlights(BOOK_A), "");
+  ASSERT_TRUE(highlight(BOOK_A, "two"));
+  EXPECT_EQ(highlights(BOOK_A), "two");
+  EXPECT_EQ(get(clipsOf(BOOK_A)), first);
+  replaceBook(BOOK_A, "book A");
+  openWithClips(BOOK_A);
+  EXPECT_EQ(highlights(BOOK_A), "one");
+}
+
+TEST_F(StoreRecovery, ATextKeepsItsHighlightsBesideAnEpub) {
+  card({});
+  put("/A.txt", "a text");
+  ASSERT_TRUE(highlight("/A.txt", "one"));
+  put(BOOK_A, "book A");
+  EXPECT_EQ(highlights("/A.txt"), "one");
+}
+
+TEST_F(StoreRecovery, DeletingABookRemovesOnlyItsOwnHighlights) {
+  for (const bool second : {false, true}) {
+    SCOPED_TRACE(second);
+    card({});
+    put(BOOK_A, "book A");
+    openWithClips(BOOK_A);
+    ASSERT_TRUE(highlight(BOOK_A, "one"));
+    const std::string first = get(clipsOf(BOOK_A));
+    // Another book under the name, deleted before or after it was opened.
+    replaceBook(BOOK_A, "book B");
+    std::string own;
+    if (second) {
+      openWithClips(BOOK_A, "Other");
+      ASSERT_TRUE(highlight(BOOK_A, "two"));
+      own = bookOwner::secondFile(clipsOf(BOOK_A), BOOK_A);
+      ASSERT_TRUE(has(own));
+    }
+    ASSERT_TRUE(removeBookFile(BOOK_A));
+    EXPECT_EQ(get(clipsOf(BOOK_A)), first);
+    if (second) EXPECT_FALSE(has(own));
+    put(BOOK_A, "book A");
+    ASSERT_TRUE(removeBookFile(BOOK_A));
+    EXPECT_FALSE(has(clipsOf(BOOK_A)));
+  }
+}
+
+TEST_F(StoreRecovery, ABookOrOwnerFileThatCannotBeReadChangesNoHighlights) {
+  for (const bool ownerFails : {true, false}) {
+    SCOPED_TRACE(ownerFails);
+    reboot();
+    card({});
+    put(BOOK_A, "book A");
+    openWithClips(BOOK_A);
+    ASSERT_TRUE(highlight(BOOK_A, "one"));
+    // Not a store's file: what an empty store name would be taken to own.
+    put(".deleted", "other");
+    const auto before = fakeSd::names;
+    fakeSd::readFails.insert(ownerFails ? clipsOf(BOOK_A) + ".id" : std::string(BOOK_A));
+    openWithClips(BOOK_A, "New");
+    EXPECT_EQ(highlights(BOOK_A), "unreadable");
+    EXPECT_FALSE(highlight(BOOK_A, "two"));
+    EXPECT_FALSE(ClippingStore::moveBook(BOOK_A, BOOK_B));
+    EXPECT_EQ(fakeSd::names, before);
+    // The book itself can still be deleted; its highlights stay.
+    ASSERT_TRUE(removeBookFile(BOOK_A));
+    fakeSd::readFails.clear();
+    EXPECT_TRUE(has(clipsOf(BOOK_A)));
+    EXPECT_TRUE(has(".deleted"));
+  }
+}
+
+TEST_F(StoreRecovery, ARenameOntoADeletedBooksNameLeavesItsHighlightsBehind) {
+  card({});
+  put(BOOK_B, "book B");
+  openWithClips(BOOK_B, "Theirs");
+  ASSERT_TRUE(highlight(BOOK_B, "theirs"));
+  put(BOOK_A, "book A");
+  openWithClips(BOOK_A);
+  const std::string theirs = get(clipsOf(BOOK_B));
+  // Only the book goes, as over USB.
+  ASSERT_TRUE(Storage.remove(BOOK_B));
+  ASSERT_TRUE(highlight(BOOK_A, "one"));
+  ASSERT_TRUE(ClippingStore::moveBook(BOOK_A, BOOK_B));
+  EXPECT_EQ(highlights(BOOK_B), "one");
+  EXPECT_EQ(get(clipsOf(BOOK_B)), theirs);
+  // And on to a third name, from its second file.
+  ASSERT_TRUE(ClippingStore::moveBook(BOOK_B, BOOK_C));
+  openWithClips(BOOK_C);
+  EXPECT_EQ(highlights(BOOK_C), "one");
+  EXPECT_EQ(get(clipsOf(BOOK_B)), theirs);
+}
+
 // An owner file that names no book counts as none.
 TEST_F(StoreRecovery, AnOwnerFileWithoutAnIdSaysNothing) {
   card({});
@@ -1513,5 +1637,84 @@ TEST_F(StoreRecovery, ALoadThatCannotTellTheOwnerSaysNotToSaveBack) {
   fakeSd::readFails.clear();
   EXPECT_TRUE(BookmarkFile::load(BOOK_A, list, nullptr, &canSaveAfter));
   EXPECT_TRUE(canSaveAfter);
+}
+TEST_F(StoreRecovery, ABookPutAtARenamedBooksPathBeforeItIsOpenedGetsNoHighlights) {
+  card({});
+  put(BOOK_A, "book A");
+  ASSERT_TRUE(highlight(BOOK_A, "one"));
+  ASSERT_TRUE(ClippingStore::moveBook(BOOK_A, BOOK_B));
+  replaceBook(BOOK_B, "another book");
+  openWithClips(BOOK_B);
+  EXPECT_EQ(highlights(BOOK_B), "");
+}
+
+TEST_F(StoreRecovery, ANoteForASecondBooksHighlightsWaitsForTheBookToBeRead) {
+  card({});
+  put(BOOK_A, "book A");
+  put(clipsOf(BOOK_A) + ".id", R"({"h":"another"})");
+  put(clipsOf(BOOK_A), "theirs");
+  openWithClips(BOOK_A);
+  ASSERT_TRUE(highlight(BOOK_A, "mine"));
+  planMove(BOOK_A, BOOK_B);
+  ASSERT_TRUE(ClippingStore::moveBook(BOOK_A, BOOK_B));
+  // The book's own rename done, one highlight file still to be brought over at the start.
+  const std::string from = bookOwner::secondFile(clipsOf(BOOK_A), BOOK_B);
+  ASSERT_TRUE(Storage.rename(clipsOf(BOOK_B).c_str(), from.c_str()));
+  fakeSd::readFails.insert(BOOK_B);
+  bookMove::settle();
+  fakeSd::readFails.clear();
+  ASSERT_TRUE(has(NOTE));
+  bookMove::settle();
+  EXPECT_FALSE(has(NOTE));
+  EXPECT_EQ(highlights(BOOK_B), "mine");
+  EXPECT_EQ(get(clipsOf(BOOK_A)), "theirs");
+}
+// Cut anywhere in a delete: the other book's files are as they were, and a book put at the path afterwards gets
+// neither the other's nor the deleted one's.
+TEST_F(StoreRecovery, ADeleteCutAtAnyStepGivesNothingToTheNextBook) {
+  for (const bool second : {false, true}) {
+    for (const bool inside : {false, true}) {
+      for (unsigned i = 1;; ++i) {
+        SCOPED_TRACE(std::to_string(second) + " cut " + std::to_string(i) + (inside ? " inside" : " after"));
+        reboot();
+        card({});
+        put(BOOK_A, "book A");
+        put(marksOf(BOOK_A), FILED);
+        openWithClips(BOOK_A);
+        ASSERT_TRUE(highlight(BOOK_A, "first"));
+        std::string marksBefore = get(marksOf(BOOK_A)), clipsBefore = get(clipsOf(BOOK_A));
+        if (second) {
+          openBook(BOOK_A);
+          replaceBook(BOOK_A, "book B");
+          openBook(BOOK_A, "Other");
+          openWithClips(BOOK_A, "Other");
+          ASSERT_TRUE(addMark(BOOK_A, "/b"));
+          ASSERT_TRUE(highlight(BOOK_A, "second"));
+        }
+        (inside ? fakeSd::cutInside : fakeSd::cutAfter) = fakeSd::mutation + i;
+        bool wasCut = false;
+        try {
+          removeBookFile(BOOK_A);
+        } catch (const fakeSd::PowerCut&) {
+          wasCut = true;
+        }
+        reboot();
+        writeOtherFiles();
+        if (second) {
+          EXPECT_EQ(get(clipsOf(BOOK_A)), clipsBefore);
+        }
+        EXPECT_EQ(get(marksOf(BOOK_A)), marksBefore);
+        // A cut inside the removal of the book may leave it: then it is as it was.
+        if (!has(BOOK_A)) {
+          put(BOOK_A, "book C");
+          openBook(BOOK_A, "Third");
+          openWithClips(BOOK_A, "Third");
+          EXPECT_EQ(xpaths(BOOK_A), "");
+          EXPECT_EQ(highlights(BOOK_A), "");
+        }
+        if (!wasCut || ::testing::Test::HasFailure()) break;
+      }
+    }
+  }
 }
 }  // namespace

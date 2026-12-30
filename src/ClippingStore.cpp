@@ -15,6 +15,7 @@
 #include <functional>
 
 #include "clippings/ClippingPreview.h"
+#include "util/BookOwner.h"
 
 namespace {
 constexpr uint8_t LEGACY_VERSION = 1;
@@ -64,10 +65,23 @@ bool copyBytes(HalFile& in, HalFile& out, uint16_t length) {
 constexpr const char* STORE_SUFFIXES[] = {"", ".bak", ".tmp", ".deleted", ".migrate.bak"};
 enum class MovePhase { Check, Move, Rollback };
 
+bool hasStoreFiles(const std::string& file) {
+  return std::any_of(std::begin(STORE_SUFFIXES), std::end(STORE_SUFFIXES),
+                     [&](const char* suffix) { return Storage.exists((file + suffix).c_str()); });
+}
+
+// The book is at `from` in every phase.
 bool moveStoreFiles(const std::string& from, const std::string& to, const MovePhase phase) {
-  const std::string source = storeFilePathForBook(from, "epub");
-  const std::string target = storeFilePathForBook(to, "epub");
-  if (source == target) return true;
+  const std::string fromPrimary = storeFilePathForBook(from, "epub");
+  const std::string toPrimary = storeFilePathForBook(to, "epub");
+  if (fromPrimary == toPrimary) return true;
+  const std::string source = bookOwner::file(fromPrimary, from);
+  const std::string target = bookOwner::file(toPrimary, to, from);
+  if (source.empty() || target.empty()) {
+    LOG_ERR("CLIP", "Could not tell which clippings are the book's: %s", from.c_str());
+    return false;
+  }
+  if (phase == MovePhase::Move && hasStoreFiles(source)) bookOwner::handOver(target, toPrimary, fromPrimary, from);
   return std::all_of(std::begin(STORE_SUFFIXES), std::end(STORE_SUFFIXES), [&](const char* suffix) {
     const std::string oldPath = source + suffix;
     const std::string newPath = target + suffix;
@@ -153,7 +167,12 @@ bool ClippingStore::loadForBook(const std::string& filePath, const std::string& 
   bookTitle = title;
   bookAuthor = author;
 
-  storeFilePath = storeFilePathForBook(filePath, bookType);
+  // Asked once: the same file is used until the next load.
+  storeFilePath = bookOwner::file(storeFilePathForBook(filePath, bookType), filePath);
+  if (storeFilePath.empty()) {
+    LOG_ERR("CLIP", "Could not tell which clippings are the book's: %s", filePath.c_str());
+    return false;
+  }
   const std::string backup = storeFilePath + ".bak";
   if (!Storage.exists(storeFilePath.c_str()) && Storage.exists(backup.c_str()) &&
       !Storage.rename(backup.c_str(), storeFilePath.c_str())) {
@@ -654,8 +673,9 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
   return true;
 }
 
-bool ClippingStore::deleteForFilePath(const std::string& filePath, const std::string& bookType) {
-  const std::string path = storeFilePathForBook(filePath, bookType);
+std::string ClippingStore::storePath(const std::string& filePath) { return storeFilePathForBook(filePath, "epub"); }
+
+bool ClippingStore::deleteStore(const std::string& path) {
   bool ok = true;
   for (const char* suffix : STORE_SUFFIXES) {
     const std::string sidecar = path + suffix;
@@ -667,17 +687,11 @@ bool ClippingStore::deleteForFilePath(const std::string& filePath, const std::st
   return ok;
 }
 
-bool ClippingStore::canMoveStores(const std::string& from, const std::string& to) {
-  const std::string source = storeFilePathForBook(from, "epub");
-  if (source == storeFilePathForBook(to, "epub")) return false;
-  const bool any = std::any_of(std::begin(STORE_SUFFIXES), std::end(STORE_SUFFIXES),
-                               [&](const char* suffix) { return Storage.exists((source + suffix).c_str()); });
-  return any && moveStoreFiles(from, to, MovePhase::Check);
+bool ClippingStore::canMoveStores(const std::string& source, const std::string& target) {
+  return source != target && hasStoreFiles(source) && !hasStoreFiles(target);
 }
 
-bool ClippingStore::moveStores(const std::string& from, const std::string& to) {
-  const std::string source = storeFilePathForBook(from, "epub");
-  const std::string target = storeFilePathForBook(to, "epub");
+bool ClippingStore::moveStores(const std::string& source, const std::string& target) {
   if (source == target) return true;
   bool all = true;
   for (const char* suffix : STORE_SUFFIXES) {

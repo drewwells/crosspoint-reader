@@ -75,15 +75,20 @@ class ClippingStore {
   bool readClippingText(size_t index, std::string& out) const;
   bool readClippingText(const Clipping& clipping, std::string& out) const;
 
-  static bool deleteForFilePath(const std::string& filePath, const std::string& bookType);
+  // The name a book's highlights are kept under. Another book may have taken it: bookOwner::file() says which
+  // file is this book's.
+  static std::string storePath(const std::string& filePath);
+  // Deletes that file and what belongs to it.
+  static bool deleteStore(const std::string& file);
   // Move a book or folder together with its clipping stores and deletion journals.
   static bool moveBook(const std::string& from, const std::string& to);
 
-  // For a book's stores a power cut left behind (see BookMove). canMoveStores: `from` has some and `to` none.
-  static bool canMoveStores(const std::string& from, const std::string& to);
-  // Takes what is under `from` to `to`. Where a cut left a file under both, the one under `from` is set aside.
-  // False: something stayed because the two differ, or the card did not allow it.
-  static bool moveStores(const std::string& from, const std::string& to);
+  // For a book's stores a power cut left behind (see BookMove). The arguments are bookOwner::file() names.
+  // canMoveStores: `source` has some and `target` none.
+  static bool canMoveStores(const std::string& source, const std::string& target);
+  // Takes what is under `source` to `target`. Where a cut left a file under both, the one under `source` is set
+  // aside. False: something stayed because the two differ, or the card did not allow it.
+  static bool moveStores(const std::string& source, const std::string& target);
 
  private:
   static ClippingStore instance;

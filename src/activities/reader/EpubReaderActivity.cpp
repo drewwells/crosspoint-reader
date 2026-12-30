@@ -376,8 +376,10 @@ bool EpubReaderActivity::loadBook() {
 
   loadLinkStack();
   // Before anything reads them: what is kept under this path may be another book's.
-  bookOwner::claim(BookmarkUtil::getBookmarkPath(epub->getPath()), epub->getPath(), epub->getTitle(),
-                   epub->getAuthor());
+  for (const std::string& kept :
+       {BookmarkUtil::getBookmarkPath(epub->getPath()), ClippingStore::storePath(epub->getPath())}) {
+    bookOwner::claim(kept, epub->getPath(), epub->getTitle(), epub->getAuthor());
+  }
   loadCachedBookmarks();
   if (!CLIPPINGS.loadForBook(epub->getPath(), epub->getTitle(), epub->getAuthor(), "epub")) {
     LOG_ERR("CLIP", "Failed to load clippings for %s", epub->getPath().c_str());

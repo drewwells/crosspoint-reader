@@ -269,13 +269,13 @@ TEST(ClippingStore, MoveRefusesExistingDestinationHistoryAndDeleteCleansSidecars
   store.unload();
   EXPECT_FALSE(ClippingStore::moveBook("/one.epub", "/two.epub"));
   EXPECT_TRUE(Storage.exists("/one.epub"));
-  EXPECT_TRUE(ClippingStore::deleteForFilePath("/two.epub", "epub"));
+  EXPECT_TRUE(ClippingStore::deleteStore(ClippingStore::storePath("/two.epub")));
   EXPECT_TRUE(ClippingStore::moveBook("/one.epub", "/two.epub"));
   const auto path = storePath();
   fake::add(path + ".deleted", std::string(65, 'x'));
   fake::add(path + ".bak");
   fake::add(path + ".tmp");
-  EXPECT_TRUE(ClippingStore::deleteForFilePath("/two.epub", "epub"));
+  EXPECT_TRUE(ClippingStore::deleteStore(ClippingStore::storePath("/two.epub")));
   EXPECT_FALSE(Storage.exists(path.c_str()));
   EXPECT_FALSE(Storage.exists((path + ".deleted").c_str()));
   EXPECT_FALSE(Storage.exists((path + ".bak").c_str()));

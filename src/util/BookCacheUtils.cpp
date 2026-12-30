@@ -78,10 +78,12 @@ bool removeBookFile(const std::string& path) {
     const std::string bookmarks = BookmarkUtil::getBookmarkPath(path);
     if (PersistableStoreBase::docFileExists(bookmarks)) bookOwner::claim(bookmarks, path, "", "");
   }
+  // Asked before the book is gone. Empty: it cannot be told whose they are, and they stay.
+  const std::string clippings = bookOwner::file(ClippingStore::storePath(path), path);
   if (!Storage.remove(path.c_str())) return false;
   sleepImageChanged(path.c_str());
   if (!cachePath.empty() && Storage.exists(cachePath.c_str()) && !Storage.removeDir(cachePath.c_str())) {
     LOG_ERR("BookCache", "Failed to clear cache after deleting book: %s", cachePath.c_str());
   }
-  return ClippingStore::deleteForFilePath(path, "epub");
+  return clippings.empty() || ClippingStore::deleteStore(clippings);
 }

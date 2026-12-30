@@ -67,7 +67,11 @@ class BookMoveCallers(unittest.TestCase):
 
     def test_a_book_is_noted_as_owner_before_its_bookmarks_and_highlights_are_read(self):
         text = (SRC / "activities/reader/EpubReaderActivity.cpp").read_text()
-        claim = text.index("bookOwner::claim(BookmarkUtil::getBookmarkPath(epub->getPath()), epub->getPath()")
+        claim = text.index("bookOwner::claim(kept, epub->getPath()")
+        self.assertIn(
+            "{BookmarkUtil::getBookmarkPath(epub->getPath()), ClippingStore::storePath(epub->getPath())}",
+            " ".join(text.split()),
+        )
         self.assertLess(claim, text.index("loadCachedBookmarks();\n  if (!CLIPPINGS.loadForBook("))
 
     def test_a_book_is_claimed_with_its_title_then_its_author(self):
